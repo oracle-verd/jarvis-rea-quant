@@ -1,0 +1,6 @@
+{
+  "name": "JARVIS — Mark-LVI Command Center",
+  "description": "Autonomous engineering, sandboxed reverse-engineering Evidence Ledger, ICT 2022 + DexterLab SD market engine, and disciplined post-trade learning journal.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

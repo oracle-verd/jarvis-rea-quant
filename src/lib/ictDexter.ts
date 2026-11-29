@@ -514,3 +514,231 @@ export const SAMPLE_EURUSD_BULLISH_CANDLES: Candle[] = [
   { timestamp: '03:45', open: 1.0523, high: 1.0554, low: 1.0522, close: 1.0551 }, // Displacement + MSS > 1.0545
   { timestamp: '03:50', open: 1.0551, high: 1.0562, low: 1.0540, close: 1.0559 }, // Bullish FVG 1.0531 - 1.0540
 ];
+
+export interface TvTimeframeOption {
+  label: string;
+  tvInterval: string;
+  slotName: string;
+}
+
+export const TV_TIMEFRAMES: TvTimeframeOption[] = [
+  { label: 'M', tvInterval: 'M', slotName: 'Monthly' },
+  { label: 'W', tvInterval: 'W', slotName: 'Weekly' },
+  { label: 'D', tvInterval: 'D', slotName: 'Daily' },
+  { label: '4H', tvInterval: '240', slotName: '4H' },
+  { label: '1H', tvInterval: '60', slotName: '1H' },
+  { label: '15M', tvInterval: '15', slotName: '15M' },
+  { label: '5M', tvInterval: '5', slotName: '5M' },
+  { label: '1M', tvInterval: '1', slotName: '1M' },
+];
+
+export interface TvSymbolPreset {
+  symbol: string;
+  label: string;
+  correlatedSmt: string;
+  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO';
+}
+
+export const TV_SYMBOL_PRESETS: TvSymbolPreset[] = [
+  { symbol: 'CAPITALCOM:US100', label: 'US100 / NQ', correlatedSmt: 'CAPITALCOM:US500', assetClass: 'INDEX_FUTURES' },
+  { symbol: 'CAPITALCOM:US500', label: 'US500 / ES', correlatedSmt: 'CAPITALCOM:US100', assetClass: 'INDEX_FUTURES' },
+  { symbol: 'FX:EURUSD', label: 'EURUSD', correlatedSmt: 'CAPITALCOM:DXY', assetClass: 'FX' },
+  { symbol: 'FX:GBPUSD', label: 'GBPUSD', correlatedSmt: 'FX:EURUSD', assetClass: 'FX' },
+  { symbol: 'OANDA:XAUUSD', label: 'XAUUSD', correlatedSmt: 'CAPITALCOM:DXY', assetClass: 'METALS' },
+  { symbol: 'BINANCE:BTCUSDT', label: 'BTCUSDT', correlatedSmt: 'BINANCE:ETHUSDT', assetClass: 'CRYPTO' },
+  { symbol: 'CAPITALCOM:DXY', label: 'DXY', correlatedSmt: 'FX:EURUSD', assetClass: 'FX' },
+];
+
+export function normalizeTradingViewSymbol(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/\s+/g, '');
+  if (!cleaned) return 'CAPITALCOM:US100';
+  if (cleaned === 'NQ1!' || cleaned === 'NQ' || cleaned === 'US100' || cleaned === 'NAS100') {
+    return 'CAPITALCOM:US100';
+  }
+  if (cleaned === 'ES1!' || cleaned === 'ES' || cleaned === 'US500' || cleaned === 'SPX500') {
+    return 'CAPITALCOM:US500';
+  }
+  if (cleaned === 'EURUSD') return 'FX:EURUSD';
+  if (cleaned === 'GBPUSD') return 'FX:GBPUSD';
+  if (cleaned === 'XAUUSD' || cleaned === 'GOLD') return 'OANDA:XAUUSD';
+  if (cleaned === 'BTCUSDT' || cleaned === 'BTCUSD') return 'BINANCE:BTCUSDT';
+  if (cleaned === 'DXY' || cleaned === 'TVC:DXY') return 'CAPITALCOM:DXY';
+  return cleaned;
+}
+
+export function getCorrelatedSmtSymbol(primarySymbol: string): string {
+  const normalized = normalizeTradingViewSymbol(primarySymbol);
+  const preset = TV_SYMBOL_PRESETS.find((p) => p.symbol === normalized);
+  if (preset) return preset.correlatedSmt;
+  if (normalized.includes('ETH')) return 'BINANCE:BTCUSDT';
+  if (normalized.includes('BTC')) return 'BINANCE:ETHUSDT';
+  if (normalized.startsWith('FX:')) return 'CAPITALCOM:DXY';
+  if (normalized.includes('SPY') || normalized.includes('ES')) return 'CAPITALCOM:US100';
+  return 'CAPITALCOM:US500';
+}
+
+export function resolveTvInterval(slotOrInterval: string): string {
+  const trimmed = slotOrInterval.trim();
+  const match = TV_TIMEFRAMES.find(
+    (t) =>
+      t.slotName.toUpperCase() === trimmed.toUpperCase() ||
+      t.label.toUpperCase() === trimmed.toUpperCase() ||
+      t.tvInterval.toUpperCase() === trimmed.toUpperCase(),
+  );
+  return match?.tvInterval ?? '5';
+}
+
+export function buildTradingViewEmbedUrl(params: {
+  symbol: string;
+  interval: string;
+  theme?: 'dark' | 'light';
+  timezone?: string;
+  hideSideToolbar?: boolean;
+}): string {
+  const symbol = normalizeTradingViewSymbol(params.symbol);
+  const interval = resolveTvInterval(params.interval);
+  const qs = new URLSearchParams({
+    symbol,
+    interval,
+    hidesidetoolbar: params.hideSideToolbar ? '1' : '0',
+    symboledit: '1',
+    saveimage: '1',
+    toolbarbg: '070b12',
+    studies: '[]',
+    theme: params.theme ?? 'dark',
+    style: '1',
+    timezone: params.timezone ?? 'America/New_York',
+    withdateranges: '1',
+    allow_symbol_change: '1',
+    locale: 'en',
+  });
+  return `https://s.tradingview.com/widgetembed/?${qs.toString()}`;
+}
+
+export const TOP_DOWN_SEQUENCE = [
+  'Monthly',
+  'Weekly',
+  'Daily',
+  '4H',
+  '1H',
+  '15M',
+  '5M',
+  '1M',
+] as const;
+
+export type TopDownTimeframe = (typeof TOP_DOWN_SEQUENCE)[number];
+
+export function getNextTopDownTimeframe(currentSlot: string): TopDownTimeframe | null {
+  const idx = TOP_DOWN_SEQUENCE.findIndex((tf) => tf.toUpperCase() === currentSlot.trim().toUpperCase());
+  if (idx === -1) return 'Monthly';
+  if (idx >= TOP_DOWN_SEQUENCE.length - 1) return null;
+  return TOP_DOWN_SEQUENCE[idx + 1];
+}
+
+export function isTopDownExecutionReady(capturedTimeframes: string[]): boolean {
+  const normalized = new Set(capturedTimeframes.map((tf) => tf.trim().toUpperCase()));
+  return normalized.has('1M');
+}
+
+export function mapTvSymbolToBinanceTicker(tvSymbol: string): string | null {
+  const norm = normalizeTradingViewSymbol(tvSymbol);
+  if (norm.startsWith('BINANCE:')) {
+    return norm.slice('BINANCE:'.length).replace(/[^A-Z0-9]/g, '');
+  }
+  if (norm === 'BTCUSD' || norm === 'BTCUSDT') return 'BTCUSDT';
+  if (norm === 'ETHUSD' || norm === 'ETHUSDT') return 'ETHUSDT';
+  if (norm === 'SOLUSD' || norm === 'SOLUSDT') return 'SOLUSDT';
+  return null;
+}
+
+export function mapTvSymbolToYahooTicker(tvSymbol: string): string {
+  const norm = normalizeTradingViewSymbol(tvSymbol);
+  switch (norm) {
+    case 'CAPITALCOM:US100':
+    case 'CME_MINI:NQ1!':
+    case 'OANDA:NAS100USD':
+    case 'FOREXCOM:NSXUSD':
+      return 'NQ=F';
+    case 'CAPITALCOM:US500':
+    case 'CME_MINI:ES1!':
+    case 'OANDA:SPX500USD':
+      return 'ES=F';
+    case 'FX:EURUSD':
+    case 'OANDA:EURUSD':
+      return 'EURUSD=X';
+    case 'FX:GBPUSD':
+    case 'OANDA:GBPUSD':
+      return 'GBPUSD=X';
+    case 'FX:USDJPY':
+      return 'USDJPY=X';
+    case 'FX:AUDUSD':
+      return 'AUDUSD=X';
+    case 'OANDA:XAUUSD':
+    case 'COMEX:GC1!':
+      return 'GC=F';
+    case 'CAPITALCOM:DXY':
+    case 'TVC:DXY':
+      return 'DX-Y.NYB';
+    case 'BINANCE:BTCUSDT':
+      return 'BTC-USD';
+    case 'BINANCE:ETHUSDT':
+      return 'ETH-USD';
+    default: {
+      const stripped = norm.includes(':') ? norm.split(':')[1] : norm;
+      return stripped;
+    }
+  }
+}
+
+export function aggregateCandles(candles: Candle[], groupSize: number): Candle[] {
+  if (groupSize <= 1 || candles.length === 0) return candles;
+  const out: Candle[] = [];
+  for (let i = 0; i < candles.length; i += groupSize) {
+    const chunk = candles.slice(i, i + groupSize);
+    if (chunk.length === 0) continue;
+    out.push({
+      timestamp: chunk[0].timestamp,
+      open: chunk[0].open,
+      high: Math.max(...chunk.map((c) => c.high)),
+      low: Math.min(...chunk.map((c) => c.low)),
+      close: chunk[chunk.length - 1].close,
+      volume: chunk.reduce((acc, c) => acc + (c.volume ?? 0), 0),
+    });
+  }
+  return out;
+}
+
+export interface MarketSnapshotMetrics {
+  lastClose: number;
+  rangeHigh: number;
+  rangeLow: number;
+  equilibrium50: number;
+  positionInRangePct: number;
+  zoneLabel: 'PREMIUM' | 'DISCOUNT' | 'EQUILIBRIUM';
+  changePct: number;
+}
+
+export function computeMarketSnapshotMetrics(candles: Candle[], precision = 2): MarketSnapshotMetrics | null {
+  if (candles.length === 0) return null;
+  const firstOpen = candles[0].open;
+  const lastClose = candles[candles.length - 1].close;
+  const rangeHigh = Math.max(...candles.map((c) => c.high));
+  const rangeLow = Math.min(...candles.map((c) => c.low));
+  const span = Math.max(rangeHigh - rangeLow, 1e-9);
+  const equilibrium50 = roundVal((rangeHigh + rangeLow) / 2, precision);
+  const positionInRangePct = roundVal(((lastClose - rangeLow) / span) * 100, 1);
+  const zoneLabel: MarketSnapshotMetrics['zoneLabel'] =
+    positionInRangePct >= 55 ? 'PREMIUM' : positionInRangePct <= 45 ? 'DISCOUNT' : 'EQUILIBRIUM';
+  const changePct = firstOpen !== 0 ? roundVal(((lastClose - firstOpen) / firstOpen) * 100, 2) : 0;
+  return {
+    lastClose: roundVal(lastClose, precision),
+    rangeHigh: roundVal(rangeHigh, precision),
+    rangeLow: roundVal(rangeLow, precision),
+    equilibrium50,
+    positionInRangePct,
+    zoneLabel,
+    changePct,
+  };
+}
+
+

@@ -1,4 +1,4 @@
-import { Activity, BookOpen, Cpu, ShieldCheck, Terminal } from 'lucide-react';
+import { Activity, BookOpen, BrainCircuit, Cpu, Home, ShieldCheck, Terminal } from 'lucide-react';
 import { NavSection } from './types';
 
 interface SidebarProps {
@@ -8,13 +8,17 @@ interface SidebarProps {
   logsCount: number;
   totalTrades: number;
   expectancyR: number;
+  activeTasksCount?: number;
+  activeRoutinesCount?: number;
 }
 
 const NAV_ITEMS: { id: NavSection; label: string; subtitle: string; icon: typeof Terminal }[] = [
+  { id: 'home', label: 'Holo Home', subtitle: 'Merged Avatar & Reactor', icon: Home },
   { id: 'core', label: 'Core Command', subtitle: 'Orchestration & Guardrails', icon: Terminal },
-  { id: 'rea', label: 'RE-Lab Inspector', subtitle: 'Static Triage & Ledger', icon: ShieldCheck },
+  { id: 'rea', label: 'RE-Lab Inspector', subtitle: 'morluto/rea & 263 MCP Tools', icon: ShieldCheck },
   { id: 'ict', label: 'ICT + DexterLab', subtitle: '2022 Model & SD Math', icon: Activity },
   { id: 'journal', label: 'Learning Journal', subtitle: 'Post-Trade Attribution', icon: BookOpen },
+  { id: 'automation', label: 'Memory & Tasks', subtitle: 'Mark-LVII Subsystems', icon: BrainCircuit },
 ];
 
 export function Sidebar({
@@ -24,23 +28,29 @@ export function Sidebar({
   logsCount,
   totalTrades,
   expectancyR,
+  activeTasksCount = 0,
+  activeRoutinesCount = 0,
 }: SidebarProps) {
   return (
     <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-800/80 bg-[#090f1a] flex flex-col justify-between">
       <div>
-        <div className="px-5 py-4 border-b border-slate-800/80 flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-md bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-300">
+        <button
+          type="button"
+          onClick={() => onSelectSection('home')}
+          className="w-full px-5 py-4 border-b border-slate-800/80 flex items-center gap-2.5 text-left hover:bg-slate-800/30 transition-colors cursor-pointer"
+        >
+          <div className="w-8 h-8 rounded-md bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-300 shrink-0">
             <Cpu className="w-4 h-4" aria-hidden="true" />
           </div>
           <div>
             <div className="text-sm font-semibold tracking-tight text-slate-100 whitespace-nowrap">
-              JARVIS Mark-LVI
+              JARVIS Mark-LVII
             </div>
             <div className="text-[11px] text-slate-400 whitespace-nowrap">
-              Integrated Command Core
+              Autonomous Core + REA
             </div>
           </div>
-        </div>
+        </button>
 
         <nav aria-label="Primary sections" className="p-3 flex lg:flex-col gap-1 overflow-x-auto">
           {NAV_ITEMS.map((item) => {
@@ -77,6 +87,12 @@ export function Sidebar({
         <div className="flex items-center justify-between text-slate-300">
           <span className="text-slate-400">Evidence Reports</span>
           <span className="font-mono tabular-nums">{logsCount}</span>
+        </div>
+        <div className="flex items-center justify-between text-slate-300">
+          <span className="text-slate-400">Workers / Routines</span>
+          <span className="font-mono tabular-nums">
+            {activeTasksCount} / {activeRoutinesCount}
+          </span>
         </div>
         <div className="flex items-center justify-between text-slate-300">
           <span className="text-slate-400">Journal Expectancy</span>

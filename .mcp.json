@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "rea": {
+      "command": "node",
+      "args": ["./node_modules/rea-agents/scripts/rea.mjs", "mcp"],
+      "env": {
+        "REA_WAKARU_COMMAND": "./node_modules/@wakaru/cli/bin/wakaru",
+        "REA_OBJDUMP_COMMAND": "/usr/bin/objdump",
+        "REA_JAVASCRIPT_PRLIMIT_COMMAND": "/usr/bin/prlimit"
+      }
+    }
+  }
+}

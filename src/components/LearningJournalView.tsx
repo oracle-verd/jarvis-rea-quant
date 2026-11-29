@@ -41,6 +41,7 @@ export function LearningJournalView({
   const [selectedTags, setSelectedTags] = useState<FailureTag[]>([]);
   const [notes, setNotes] = useState('');
   const [submittingTrade, setSubmittingTrade] = useState(false);
+  const [tradeFeedback, setTradeFeedback] = useState<string | null>(null);
 
   // Rule weight proposal form
   const [ruleKey, setRuleKey] = useState('ny_am_fvg_ce_weight');
@@ -58,6 +59,7 @@ export function LearningJournalView({
     e.preventDefault();
     if (!symbol.trim() || submittingTrade) return;
     setSubmittingTrade(true);
+    setTradeFeedback(null);
     try {
       const resp = await fetch('/api/journal/trades', {
         method: 'POST',
@@ -85,6 +87,9 @@ export function LearningJournalView({
         onJournalUpdated({ trades: data.trades, ruleWeights: data.ruleWeights, stats: data.stats });
         setNotes('');
         setSelectedTags([]);
+        setTradeFeedback(`Logged ${data.trade?.symbol ?? symbol.trim()} (${Number(rMultiple).toFixed(2)}R) -> ${data.trade?.quadrant ?? 'Recorded'}.`);
+      } else {
+        setTradeFeedback(data.error ?? 'Failed to log trade.');
       }
     } finally {
       setSubmittingTrade(false);
@@ -268,13 +273,20 @@ export function LearningJournalView({
             />
           </div>
 
-          <button
-            type="submit"
-            disabled={submittingTrade}
-            className="px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 cursor-pointer"
-          >
-            {submittingTrade ? 'Logging...' : 'Log Trade'}
-          </button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="submit"
+              disabled={submittingTrade}
+              className="px-4 py-2 rounded-md text-xs font-medium bg-amber-500/15 text-amber-200 border border-amber-500/45 hover:bg-amber-500/25 cursor-pointer"
+            >
+              {submittingTrade ? 'Logging...' : 'Log Trade'}
+            </button>
+            {tradeFeedback && (
+              <span role="status" className="text-xs font-mono text-emerald-300">
+                {tradeFeedback}
+              </span>
+            )}
+          </div>
         </form>
 
         {/* Rule Weight Sample-Size Gate */}
@@ -418,21 +430,29 @@ export function LearningJournalView({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {visibleTrades.map((t) => (
-                <tr key={t.id}>
-                  <td className="py-2 text-slate-100">{t.symbol}</td>
-                  <td className="py-2 text-slate-400">{t.sessionKillzone}</td>
-                  <td className="py-2 text-cyan-300">{t.quadrant}</td>
-                  <td className={`py-2 text-right ${t.rMultiple >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                    {t.rMultiple >= 0 ? '+' : ''}
-                    {t.rMultiple.toFixed(2)}R
-                  </td>
-                  <td className="py-2 pl-4 text-slate-300">
-                    {t.failureTags.length > 0 ? `${t.failureTags.join(', ')} — ` : ''}
-                    {t.notes}
+              {visibleTrades.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="py-4 text-center text-slate-500">
+                    No trades recorded in this attribution quadrant yet.
                   </td>
                 </tr>
-              ))}
+              ) : (
+                visibleTrades.map((t) => (
+                  <tr key={t.id}>
+                    <td className="py-2 text-slate-100">{t.symbol}</td>
+                    <td className="py-2 text-slate-400">{t.sessionKillzone}</td>
+                    <td className="py-2 text-cyan-300">{t.quadrant}</td>
+                    <td className={`py-2 text-right ${t.rMultiple >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {t.rMultiple >= 0 ? '+' : ''}
+                      {t.rMultiple.toFixed(2)}R
+                    </td>
+                    <td className="py-2 pl-4 text-slate-300">
+                      {t.failureTags.length > 0 ? `${t.failureTags.join(', ')} — ` : ''}
+                      {t.notes}
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>

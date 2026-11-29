@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
+import { AutomationMemoryView } from './components/AutomationMemoryView';
 import { CoreCommandView } from './components/CoreCommandView';
+import { HomeLandingView } from './components/HomeLandingView';
 import { IctDexterView } from './components/IctDexterView';
 import { LearningJournalView } from './components/LearningJournalView';
 import { ReLabView } from './components/ReLabView';
@@ -10,15 +12,18 @@ import {
   AppBootstrapPayload,
   ArtifactSummary,
   EvidenceReportItem,
+  HostTelemetrySnapshot,
   JarvisMode,
   JournalPayload,
   JournalStats,
   NavSection,
+  RebuiltAppSummary,
   WorkspaceState,
 } from './components/types';
-import { useJarvisVoice } from './hooks/useJarvisVoice';
+import { IctVoiceDirective, useJarvisVoice } from './hooks/useJarvisVoice';
 import { getNyKillzoneStatus } from './lib/ictDexter';
 import { RuleWeightRecord, TradeRecord } from './lib/learningJournal';
+import { MARK57_ACCENTS, Mark57AccentId } from './lib/mark57Protocol';
 
 const EMPTY_STATS: JournalStats = {
   totalTrades: 0,
@@ -35,7 +40,8 @@ const EMPTY_STATS: JournalStats = {
 };
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState<NavSection>('core');
+  const [activeSection, setActiveSection] = useState<NavSection>('home');
+  const [accentId, setAccentId] = useState<Mark57AccentId>('cyan');
   const [workspaceState, setWorkspaceState] = useState<WorkspaceState>({
     activeMode: 'CORE',
     sandboxVerified: false,
@@ -44,18 +50,49 @@ export default function App() {
   });
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
   const [reports, setReports] = useState<EvidenceReportItem[]>([]);
+  const [rebuiltApps, setRebuiltApps] = useState<RebuiltAppSummary[]>([]);
   const [trades, setTrades] = useState<TradeRecord[]>([]);
   const [ruleWeights, setRuleWeights] = useState<RuleWeightRecord[]>([]);
   const [journalStats, setJournalStats] = useState<JournalStats>(EMPTY_STATS);
+  const [telemetry, setTelemetry] = useState<HostTelemetrySnapshot | null>(null);
   const [nyClock, setNyClock] = useState(() => getNyKillzoneStatus());
   const [togglingSandbox, setTogglingSandbox] = useState(false);
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(false);
+  const [ictDirective, setIctDirective] = useState<{ nonce: number; directive: IctVoiceDirective } | null>(null);
+
+  const activeAccent = MARK57_ACCENTS.find((a) => a.id === accentId) ?? MARK57_ACCENTS[0];
 
   const handleVoiceStateSync = useCallback((state: WorkspaceState) => {
     setWorkspaceState(state);
   }, []);
 
-  const voice = useJarvisVoice(handleVoiceStateSync);
+  const handleRebuiltSync = useCallback(
+    (payload: {
+      rebuiltApp?: RebuiltAppSummary | null;
+      artifacts?: ArtifactSummary[];
+      reports?: EvidenceReportItem[];
+      rebuiltApps?: RebuiltAppSummary[];
+      state?: WorkspaceState;
+    }) => {
+      if (payload.state) setWorkspaceState(payload.state);
+      if (payload.artifacts) setArtifacts(payload.artifacts);
+      if (payload.reports) setReports(payload.reports);
+      if (payload.rebuiltApps) {
+        setRebuiltApps(payload.rebuiltApps);
+      } else if (payload.rebuiltApp) {
+        const app = payload.rebuiltApp;
+        setRebuiltApps((prev) => [app, ...prev.filter((a) => a.appId !== app.appId)]);
+      }
+    },
+    [],
+  );
+
+  const handleIctDirective = useCallback((directive: IctVoiceDirective) => {
+    setActiveSection('ict');
+    setIctDirective({ nonce: Date.now(), directive });
+  }, []);
+
+  const voice = useJarvisVoice(handleVoiceStateSync, handleRebuiltSync, handleIctDirective);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -63,6 +100,25 @@ export default function App() {
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const refreshTelemetry = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/telemetry');
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data.telemetry) setTelemetry(data.telemetry);
+      }
+    } catch {
+      // Ignore transient telemetry polling error
+    }
+  }, []);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void refreshTelemetry();
+    }, 4000);
+    return () => window.clearInterval(id);
+  }, [refreshTelemetry]);
 
   useEffect(() => {
     async function loadAll() {
@@ -76,6 +132,12 @@ export default function App() {
         setWorkspaceState(boot.state);
         setArtifacts(boot.artifacts);
         setJournalStats(boot.journalStats);
+        if (boot.rebuiltApps) {
+          setRebuiltApps(boot.rebuiltApps);
+        }
+        if (boot.telemetry) {
+          setTelemetry(boot.telemetry);
+        }
       }
       if (logsResp.ok) {
         const logData = await logsResp.json();
@@ -131,8 +193,14 @@ export default function App() {
       body: JSON.stringify({ command }),
     });
     const data = await resp.json();
-    if (data.state) {
-      setWorkspaceState(data.state);
+    if (data.state || data.rebuiltApps || data.rebuiltApp || data.artifacts || data.reports) {
+      handleRebuiltSync({
+        state: data.state,
+        rebuiltApp: data.rebuiltApp,
+        rebuiltApps: data.rebuiltApps,
+        artifacts: data.artifacts,
+        reports: data.reports,
+      });
     }
     if (autoSpeakReplies && data.ok && data.reply) {
       void voice.speakTextReply(String(data.reply));
@@ -143,7 +211,6 @@ export default function App() {
     if (voice.voiceStatus === 'live' || voice.voiceStatus === 'connecting') {
       voice.stopVoiceSession();
     } else {
-      setActiveSection('core');
       void voice.startVoiceSession();
     }
   }
@@ -157,6 +224,8 @@ export default function App() {
         logsCount={reports.length}
         totalTrades={journalStats.totalTrades}
         expectancyR={journalStats.expectancyR}
+        activeTasksCount={telemetry?.activeTasksCount ?? 0}
+        activeRoutinesCount={telemetry?.activeRoutinesCount ?? 0}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -174,6 +243,46 @@ export default function App() {
         />
 
         <main className="flex-1 p-5 md:p-6 max-w-7xl w-full mx-auto">
+          {activeSection === 'home' && (
+            <HomeLandingView
+              activeMode={workspaceState.activeMode}
+              sandboxVerified={workspaceState.sandboxVerified}
+              maxRiskPct={workspaceState.maxRiskPct}
+              nyClock={nyClock}
+              artifacts={artifacts}
+              logsCount={reports.length}
+              rebuiltApps={rebuiltApps}
+              journalStats={journalStats}
+              telemetry={telemetry}
+              commandHistory={workspaceState.commandHistory}
+              accentId={accentId}
+              accent={activeAccent}
+              onSelectAccent={setAccentId}
+              onNavigate={setActiveSection}
+              onSwitchMode={handleSwitchMode}
+              onSendCommand={handleSendCommand}
+              voiceStatus={voice.voiceStatus}
+              voiceName={voice.voiceName}
+              onVoiceNameChange={voice.setVoiceName}
+              muted={voice.muted}
+              onToggleMute={() => voice.setMuted((m) => !m)}
+              echoGuard={voice.echoGuard}
+              onToggleEchoGuard={() => voice.setEchoGuard((g) => !g)}
+              wakeWordEnabled={voice.wakeWordEnabled}
+              wakeStatus={voice.wakeStatus}
+              onToggleWakeWord={() => voice.setWakeWordEnabled((w) => !w)}
+              autoSpeakReplies={autoSpeakReplies}
+              onToggleAutoSpeak={() => setAutoSpeakReplies((v) => !v)}
+              micLevel={voice.micLevel}
+              speakerLevel={voice.speakerLevel}
+              liveInputTranscript={voice.liveInputTranscript}
+              liveOutputTranscript={voice.liveOutputTranscript}
+              voiceError={voice.voiceError}
+              onStartVoice={() => void voice.startVoiceSession()}
+              onStopVoice={voice.stopVoiceSession}
+            />
+          )}
+
           {activeSection === 'core' && (
             <CoreCommandView
               activeMode={workspaceState.activeMode}
@@ -183,8 +292,13 @@ export default function App() {
               logsCount={reports.length}
               journalStats={journalStats}
               commandHistory={workspaceState.commandHistory}
+              rebuiltApps={rebuiltApps}
+              telemetry={telemetry}
+              accentId={accentId}
+              onSelectAccent={setAccentId}
               onSwitchMode={handleSwitchMode}
               onSendCommand={handleSendCommand}
+              onOpenAutomation={() => setActiveSection('automation')}
               voicePanel={
                 <VoiceConsole
                   voiceStatus={voice.voiceStatus}
@@ -192,6 +306,11 @@ export default function App() {
                   onVoiceNameChange={voice.setVoiceName}
                   muted={voice.muted}
                   onToggleMute={() => voice.setMuted((m) => !m)}
+                  echoGuard={voice.echoGuard}
+                  onToggleEchoGuard={() => voice.setEchoGuard((g) => !g)}
+                  wakeWordEnabled={voice.wakeWordEnabled}
+                  wakeStatus={voice.wakeStatus}
+                  onToggleWakeWord={() => voice.setWakeWordEnabled((w) => !w)}
                   micLevel={voice.micLevel}
                   speakerLevel={voice.speakerLevel}
                   liveInputTranscript={voice.liveInputTranscript}
@@ -201,6 +320,7 @@ export default function App() {
                   onToggleAutoSpeak={() => setAutoSpeakReplies((v) => !v)}
                   onStartVoice={() => void voice.startVoiceSession()}
                   onStopVoice={voice.stopVoiceSession}
+                  accent={activeAccent}
                 />
               }
             />
@@ -210,13 +330,33 @@ export default function App() {
             <ReLabView
               artifacts={artifacts}
               reports={reports}
+              rebuiltApps={rebuiltApps}
               sandboxVerified={workspaceState.sandboxVerified}
               onArtifactUploaded={setArtifacts}
               onReportCreated={setReports}
+              onRebuiltAppCreated={handleRebuiltSync}
             />
           )}
 
-          {activeSection === 'ict' && <IctDexterView />}
+          {activeSection === 'ict' && (
+            <IctDexterView
+              nyTime={nyClock.nyTime}
+              voiceStatus={voice.voiceStatus}
+              voiceLinkMode={voice.voiceLinkMode}
+              muted={voice.muted}
+              onToggleMute={() => voice.setMuted((m) => !m)}
+              liveInputTranscript={voice.liveInputTranscript}
+              liveOutputTranscript={voice.liveOutputTranscript}
+              voiceError={voice.voiceError}
+              onStartMicVoice={() => void voice.startVoiceSession()}
+              onStartAudioCoPilot={() => void voice.startAudioCoPilotSession()}
+              onStopVoice={voice.stopVoiceSession}
+              onSendLiveVoiceText={voice.sendLiveVoiceText}
+              onSpeakTextReply={voice.speakTextReply}
+              onSendLiveVisionFrame={voice.sendLiveVisionFrame}
+              ictDirective={ictDirective}
+            />
+          )}
 
           {activeSection === 'journal' && (
             <LearningJournalView
@@ -230,6 +370,10 @@ export default function App() {
               }}
               onWeightsUpdated={setRuleWeights}
             />
+          )}
+
+          {activeSection === 'automation' && (
+            <AutomationMemoryView onStateNote={() => void refreshTelemetry()} />
           )}
         </main>
       </div>

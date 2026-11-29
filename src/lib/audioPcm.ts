@@ -41,3 +41,16 @@ export function computeRmsLevel(samples: Float32Array): number {
   const rms = Math.sqrt(sumSq / samples.length);
   return Math.max(0, Math.min(1, Math.round(rms * 400) / 100));
 }
+
+export function shouldSuppressEcho(params: {
+  echoGuardEnabled: boolean;
+  micLevel: number;
+  speakerLevel: number;
+  msSinceSpeakerOutput: number;
+}): boolean {
+  if (!params.echoGuardEnabled) return false;
+  if (params.speakerLevel <= 0.05 && params.msSinceSpeakerOutput > 900) return false;
+  // Require stronger near-field voice energy when JARVIS playback is active or echoed within 900ms
+  const calibratedFloor = Math.max(0.14, params.speakerLevel * 0.45);
+  return params.micLevel < calibratedFloor;
+}

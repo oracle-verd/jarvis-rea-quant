@@ -16,10 +16,12 @@ interface TopBarProps {
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
-  core: 'JARVIS / Core Command',
-  rea: 'JARVIS / RE-Lab Inspector',
-  ict: 'JARVIS / ICT + DexterLab',
-  journal: 'JARVIS / Learning Journal',
+  home: 'JARVIS Mark-LVII / Holo Command Home',
+  core: 'JARVIS Mark-LVII / Core Command',
+  rea: 'JARVIS Mark-LVII / RE-Lab Inspector',
+  ict: 'JARVIS Mark-LVII / ICT + DexterLab',
+  journal: 'JARVIS Mark-LVII / Learning Journal',
+  automation: 'JARVIS Mark-LVII / Memory & Tasks',
 };
 
 export function TopBar({

@@ -1,14 +1,15 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { EvidenceLedgerReport } from '../src/lib/reaProtocol';
+import { type EvidenceLedgerReport } from '../src/lib/reaProtocol.ts';
 import {
   classifyQuadrant,
   evaluateWeightUpdateGate,
-  FailureTag,
-  RuleWeightRecord,
-  TradeRecord,
-} from '../src/lib/learningJournal';
+  type FailureTag,
+  type RuleWeightRecord,
+  type TradeRecord,
+} from '../src/lib/learningJournal.ts';
+import { type TargetKind, validateRebuiltAppId } from '../src/lib/targetSecurity.ts';
 
 export type JarvisMode = 'CORE' | 'RE-LAB' | 'ICT-DEXTER' | 'LEARNING';
 
@@ -32,9 +33,23 @@ export interface JournalStore {
   ruleWeights: RuleWeightRecord[];
 }
 
+export interface RebuiltAppRecord {
+  appId: string;
+  title: string;
+  targetInput: string;
+  targetKind: TargetKind;
+  artifactName: string;
+  reportId: string;
+  summary: string;
+  createdAtUtc: string;
+  url: string;
+}
+
 const DATA_ROOT = path.resolve(process.cwd(), '.jarvis-data');
 const ARTIFACTS_DIR = path.resolve(DATA_ROOT, 'artifacts');
 const LOGS_DIR = path.resolve(DATA_ROOT, 'logs');
+const TARGETS_DIR = path.resolve(DATA_ROOT, 'targets');
+const REBUILT_APPS_DIR = path.resolve(DATA_ROOT, 'rebuilt-apps');
 const STATE_FILE = path.resolve(DATA_ROOT, 'state.json');
 const JOURNAL_FILE = path.resolve(DATA_ROOT, 'journal.json');
 
@@ -53,6 +68,8 @@ export function resolveSafeChildPath(baseDir: string, relativeName: string): str
 export function ensureWorkspaceSeeded(): void {
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   fs.mkdirSync(LOGS_DIR, { recursive: true });
+  fs.mkdirSync(TARGETS_DIR, { recursive: true });
+  fs.mkdirSync(REBUILT_APPS_DIR, { recursive: true });
 
   const existingArtifacts = fs.readdirSync(ARTIFACTS_DIR);
   if (existingArtifacts.length === 0) {
@@ -221,12 +238,17 @@ export function listArtifacts(): { name: string; sizeBytes: number }[] {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+export function getDataRoot(): string {
+  ensureWorkspaceSeeded();
+  return DATA_ROOT;
+}
+
 export function saveArtifact(name: string, contentBase64: string): { name: string; sizeBytes: number; sha256: string } {
   ensureWorkspaceSeeded();
   const safePath = resolveSafeChildPath(ARTIFACTS_DIR, name);
   const buffer = Buffer.from(contentBase64, 'base64');
-  if (buffer.length === 0 || buffer.length > 2 * 1024 * 1024) {
-    throw new Error('Artifact must be between 1 byte and 2 MB.');
+  if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+    throw new Error('Artifact must be between 1 byte and 10 MB.');
   }
   fs.mkdirSync(path.dirname(safePath), { recursive: true });
   fs.writeFileSync(safePath, buffer);
@@ -234,15 +256,20 @@ export function saveArtifact(name: string, contentBase64: string): { name: strin
   return { name: path.relative(ARTIFACTS_DIR, safePath).replaceAll('\\', '/'), sizeBytes: buffer.length, sha256 };
 }
 
-export function readArtifactBytes(name: string): { buffer: Buffer; sha256: string; safeName: string } {
+export function getArtifactAbsolutePath(name: string): { fullPath: string; safeName: string } {
   ensureWorkspaceSeeded();
   const safePath = resolveSafeChildPath(ARTIFACTS_DIR, name);
   if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
     throw new Error(`Artifact '${name}' not found inside workspace artifacts.`);
   }
-  const buffer = fs.readFileSync(safePath);
+  return { fullPath: safePath, safeName: path.relative(ARTIFACTS_DIR, safePath).replaceAll('\\', '/') };
+}
+
+export function readArtifactBytes(name: string): { buffer: Buffer; sha256: string; safeName: string } {
+  const { fullPath, safeName } = getArtifactAbsolutePath(name);
+  const buffer = fs.readFileSync(fullPath);
   const sha256 = crypto.createHash('sha256').update(buffer).digest('hex');
-  return { buffer, sha256, safeName: path.relative(ARTIFACTS_DIR, safePath).replaceAll('\\', '/') };
+  return { buffer, sha256, safeName };
 }
 
 export function saveEvidenceReport(report: EvidenceLedgerReport): string {
@@ -253,14 +280,24 @@ export function saveEvidenceReport(report: EvidenceLedgerReport): string {
   return fileName;
 }
 
+export function readEvidenceReportById(reportId: string): EvidenceLedgerReport | null {
+  ensureWorkspaceSeeded();
+  const cleanId = reportId.trim();
+  if (!/^rea_[a-z0-9_T-]+$/i.test(cleanId)) {
+    throw new Error('Invalid Evidence Ledger report ID.');
+  }
+  const safePath = resolveSafeChildPath(LOGS_DIR, `${cleanId}.json`);
+  if (!fs.existsSync(safePath) || !fs.statSync(safePath).isFile()) {
+    return null;
+  }
+  return JSON.parse(fs.readFileSync(safePath, 'utf8')) as EvidenceLedgerReport;
+}
+
 export function listEvidenceReports(): EvidenceLedgerReport[] {
   ensureWorkspaceSeeded();
   const files = fs
     .readdirSync(LOGS_DIR)
-    .filter((name) => name.endsWith('.json') && name.startsWith('rea_'))
-    .sort()
-    .reverse()
-    .slice(0, 25);
+    .filter((name) => name.endsWith('.json') && name.startsWith('rea_'));
 
   const reports: EvidenceLedgerReport[] = [];
   for (const file of files) {
@@ -272,7 +309,9 @@ export function listEvidenceReports(): EvidenceLedgerReport[] {
       // Ignore malformed log files
     }
   }
-  return reports;
+  return reports
+    .sort((a, b) => b.timestampUtc.localeCompare(a.timestampUtc))
+    .slice(0, 25);
 }
 
 export function readJournal(): JournalStore {
@@ -345,4 +384,70 @@ export function applyOrGateRuleWeight(params: {
 
   writeJournal(journal);
   return { updatedRule, journal };
+}
+
+export function getTargetsDir(): string {
+  ensureWorkspaceSeeded();
+  return TARGETS_DIR;
+}
+
+export function saveRebuiltApp(params: {
+  appId: string;
+  title: string;
+  targetInput: string;
+  targetKind: TargetKind;
+  artifactName: string;
+  reportId: string;
+  summary: string;
+  htmlContent: string;
+}): RebuiltAppRecord {
+  ensureWorkspaceSeeded();
+  const safeId = validateRebuiltAppId(params.appId);
+  const appDir = resolveSafeChildPath(REBUILT_APPS_DIR, safeId);
+  fs.mkdirSync(appDir, { recursive: true });
+
+  const meta: RebuiltAppRecord = {
+    appId: safeId,
+    title: params.title,
+    targetInput: params.targetInput,
+    targetKind: params.targetKind,
+    artifactName: params.artifactName,
+    reportId: params.reportId,
+    summary: params.summary,
+    createdAtUtc: new Date().toISOString(),
+    url: `/apps/${safeId}`,
+  };
+
+  fs.writeFileSync(resolveSafeChildPath(appDir, 'index.html'), params.htmlContent, 'utf8');
+  fs.writeFileSync(resolveSafeChildPath(appDir, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+  return meta;
+}
+
+export function listRebuiltApps(): RebuiltAppRecord[] {
+  ensureWorkspaceSeeded();
+  const entries = fs.readdirSync(REBUILT_APPS_DIR, { withFileTypes: true });
+  const apps: RebuiltAppRecord[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const safeId = validateRebuiltAppId(entry.name);
+      const metaPath = resolveSafeChildPath(REBUILT_APPS_DIR, `${safeId}/meta.json`);
+      if (fs.existsSync(metaPath)) {
+        apps.push(JSON.parse(fs.readFileSync(metaPath, 'utf8')) as RebuiltAppRecord);
+      }
+    } catch {
+      // Ignore malformed rebuilt app folders
+    }
+  }
+  return apps.sort((a, b) => b.createdAtUtc.localeCompare(a.createdAtUtc)).slice(0, 20);
+}
+
+export function readRebuiltAppHtml(appId: string): string | null {
+  ensureWorkspaceSeeded();
+  const safeId = validateRebuiltAppId(appId);
+  const htmlPath = resolveSafeChildPath(REBUILT_APPS_DIR, `${safeId}/index.html`);
+  if (!fs.existsSync(htmlPath) || !fs.statSync(htmlPath).isFile()) {
+    return null;
+  }
+  return fs.readFileSync(htmlPath, 'utf8');
 }

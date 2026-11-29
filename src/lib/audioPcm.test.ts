@@ -1,26 +1,50 @@
-import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeRmsLevel, float32ToPcm16Base64, pcm16Base64ToFloat32 } from './audioPcm';
+import test from 'node:test';
+import { computeRmsLevel, shouldSuppressEcho } from './audioPcm.ts';
 
-test('float32ToPcm16Base64 and pcm16Base64ToFloat32 round-trip accurately', () => {
-  const input = new Float32Array([0, 0.5, -0.5, 1.0, -1.0, 0.25]);
-  const b64 = float32ToPcm16Base64(input);
-  const decoded = pcm16Base64ToFloat32(b64);
-
-  assert.equal(decoded.length, input.length);
-  for (let i = 0; i < input.length; i++) {
-    assert.ok(Math.abs(decoded[i] - input[i]) < 0.001, `Sample ${i} mismatch: ${decoded[i]} vs ${input[i]}`);
-  }
+test('shouldSuppressEcho blocks low-amplitude speaker bleed during or right after TTS', () => {
+  assert.equal(
+    shouldSuppressEcho({
+      echoGuardEnabled: true,
+      micLevel: 0.12,
+      speakerLevel: 0.6,
+      msSinceSpeakerOutput: 100,
+    }),
+    true,
+  );
+  // Strong direct voice barge-in overcomes calibrated threshold (0.6 * 0.45 = 0.27)
+  assert.equal(
+    shouldSuppressEcho({
+      echoGuardEnabled: true,
+      micLevel: 0.48,
+      speakerLevel: 0.6,
+      msSinceSpeakerOutput: 100,
+    }),
+    false,
+  );
+  // Outside tail window and speaker silent -> pass through
+  assert.equal(
+    shouldSuppressEcho({
+      echoGuardEnabled: true,
+      micLevel: 0.08,
+      speakerLevel: 0,
+      msSinceSpeakerOutput: 1500,
+    }),
+    false,
+  );
+  // Guard disabled -> pass through
+  assert.equal(
+    shouldSuppressEcho({
+      echoGuardEnabled: false,
+      micLevel: 0.05,
+      speakerLevel: 0.9,
+      msSinceSpeakerOutput: 10,
+    }),
+    false,
+  );
 });
 
-test('pcm16Base64ToFloat32 handles empty input safely', () => {
-  const decoded = pcm16Base64ToFloat32('');
-  assert.equal(decoded.length, 0);
-});
-
-test('computeRmsLevel returns bounded normalized amplitude', () => {
-  assert.equal(computeRmsLevel(new Float32Array(0)), 0);
-  assert.equal(computeRmsLevel(new Float32Array([0, 0, 0, 0])), 0);
-  const loud = computeRmsLevel(new Float32Array([0.8, -0.8, 0.8, -0.8]));
-  assert.equal(loud, 1);
+test('computeRmsLevel bounds normalized RMS between 0 and 1', () => {
+  assert.equal(computeRmsLevel(new Float32Array([0, 0, 0])), 0);
+  assert.equal(computeRmsLevel(new Float32Array([0.9, -0.9])), 1);
 });

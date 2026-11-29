@@ -1,5 +1,8 @@
-import { ExternalLink, Mic, MicOff, PhoneOff, Volume2 } from 'lucide-react';
-import { JarvisVoiceName, VOICE_PROFILES, VoiceStatus } from '../hooks/useJarvisVoice';
+import { useState } from 'react';
+import { Ear, ExternalLink, Mic, MicOff, PhoneOff, ShieldCheck, Volume2 } from 'lucide-react';
+import { JarvisVoiceName, VOICE_PROFILES, VoiceStatus, WakeWordStatus } from '../hooks/useJarvisVoice';
+import { Mark57AccentTheme } from '../lib/mark57Protocol';
+import { HoloVisualMode, Mark57HoloCanvas } from './Mark57HoloCanvas';
 
 interface VoiceConsoleProps {
   voiceStatus: VoiceStatus;
@@ -7,6 +10,11 @@ interface VoiceConsoleProps {
   onVoiceNameChange: (voice: JarvisVoiceName) => void;
   muted: boolean;
   onToggleMute: () => void;
+  echoGuard: boolean;
+  onToggleEchoGuard: () => void;
+  wakeWordEnabled: boolean;
+  wakeStatus: WakeWordStatus;
+  onToggleWakeWord: () => void;
   micLevel: number;
   speakerLevel: number;
   liveInputTranscript: string;
@@ -16,9 +24,8 @@ interface VoiceConsoleProps {
   onToggleAutoSpeak: () => void;
   onStartVoice: () => void;
   onStopVoice: () => void;
+  accent: Mark57AccentTheme;
 }
-
-const BAR_FACTORS = [0.42, 0.72, 0.95, 0.65, 1.0, 0.78, 0.52, 0.88, 0.6, 0.92, 0.7, 0.45];
 
 export function VoiceConsole({
   voiceStatus,
@@ -26,6 +33,11 @@ export function VoiceConsole({
   onVoiceNameChange,
   muted,
   onToggleMute,
+  echoGuard,
+  onToggleEchoGuard,
+  wakeWordEnabled,
+  wakeStatus,
+  onToggleWakeWord,
   micLevel,
   speakerLevel,
   liveInputTranscript,
@@ -35,64 +47,97 @@ export function VoiceConsole({
   onToggleAutoSpeak,
   onStartVoice,
   onStopVoice,
+  accent,
 }: VoiceConsoleProps) {
+  const [holoMode, setHoloMode] = useState<HoloVisualMode>('merged');
   const isLive = voiceStatus === 'live';
   const isConnecting = voiceStatus === 'connecting';
-  const activeAmplitude = Math.max(micLevel, speakerLevel);
 
   return (
     <section
       data-testid="voice-console"
       className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4"
     >
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          {/* Tactical Arc Reactor / Voice Amplitude Meter */}
-          <div
-            className="w-12 h-12 rounded-full border border-cyan-500/35 bg-[#070b12] flex items-center justify-center shrink-0"
-            aria-hidden="true"
-          >
-            <div className="flex items-center gap-0.5 h-6">
-              {BAR_FACTORS.slice(0, 6).map((factor, idx) => {
-                const heightPct = isLive
-                  ? Math.max(18, Math.min(100, Math.round(18 + activeAmplitude * 82 * factor)))
-                  : 18;
-                return (
-                  <span
-                    key={idx}
-                    style={{ height: `${heightPct}%` }}
-                    className={`w-1 rounded-full transition-all duration-75 ${
-                      speakerLevel > 0.05
-                        ? 'bg-cyan-300'
-                        : isLive
-                          ? 'bg-emerald-400'
-                          : 'bg-slate-600'
-                    }`}
-                  />
-                );
-              })}
-            </div>
-          </div>
+          <Mark57HoloCanvas
+            mode={holoMode}
+            accent={accent}
+            voiceStatus={voiceStatus}
+            micLevel={micLevel}
+            speakerLevel={speakerLevel}
+            liveOutputTranscript={liveOutputTranscript}
+          />
 
-          <div>
-            <h3 className="text-sm font-semibold text-slate-100">
-              JARVIS Live Voice Link
-            </h3>
-            <p className="text-xs text-slate-400 mt-0.5 font-mono">
-              {isLive
-                ? speakerLevel > 0.05
-                  ? 'JARVIS speaking · Speak anytime to interrupt'
-                  : muted
-                    ? 'Connected · Microphone muted'
-                    : 'Listening · Real-time 16kHz PCM duplex stream'
-                : isConnecting
-                  ? 'Establishing live voice bridge...'
-                  : 'Click "Start Voice Link" for full two-way spoken conversation'}
-            </p>
+          <div className="space-y-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">
+                JARVIS Mark-LVII Live Voice &amp; Holo Core
+              </h3>
+              <p className="text-xs text-slate-400 mt-0.5 font-mono">
+                {isLive
+                  ? speakerLevel > 0.05
+                    ? 'JARVIS speaking · Viseme lip-sync active'
+                    : muted
+                      ? 'Connected · Microphone muted'
+                      : 'Listening · 16kHz PCM duplex stream'
+                  : isConnecting
+                    ? 'Establishing live voice bridge...'
+                    : wakeStatus === 'listening'
+                      ? 'Wake listener armed · Say "Hey JARVIS" or start link'
+                      : 'Start Voice Link for two-way spoken control'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="Hologram visual mode"
+                className="inline-flex rounded-md border border-slate-800 bg-[#070b12] p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setHoloMode('merged')}
+                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
+                    holoMode === 'merged'
+                      ? 'bg-slate-800 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Merged Core
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHoloMode('reactor')}
+                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
+                    holoMode === 'reactor'
+                      ? 'bg-slate-800 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Reactor Core
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHoloMode('avatar')}
+                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
+                    holoMode === 'avatar'
+                      ? 'bg-slate-800 text-cyan-200'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Holo Avatar
+                </button>
+              </div>
+
+              <span className="text-[11px] font-mono text-slate-500 tabular-nums pl-1">
+                MIC {(micLevel * 100).toFixed(0)}% · SPK {(speakerLevel * 100).toFixed(0)}%
+              </span>
+            </div>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <div>
             <label htmlFor="jarvis-voice-select" className="sr-only">
               JARVIS Voice Profile
@@ -115,11 +160,31 @@ export function VoiceConsole({
           <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
             <input
               type="checkbox"
+              checked={echoGuard}
+              onChange={onToggleEchoGuard}
+            />
+            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+            Echo Guard
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={wakeWordEnabled}
+              onChange={onToggleWakeWord}
+            />
+            <Ear className={`w-3.5 h-3.5 ${wakeStatus === 'listening' ? 'text-cyan-300' : 'text-slate-400'}`} aria-hidden="true" />
+            Hey JARVIS
+          </label>
+
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
+            <input
+              type="checkbox"
               checked={autoSpeakReplies}
               onChange={onToggleAutoSpeak}
             />
             <Volume2 className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
-            Auto-Speak Replies
+            Auto-Speak
           </label>
 
           {isLive && (

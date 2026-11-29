@@ -1,8 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { computeRmsLevel, float32ToPcm16Base64, pcm16Base64ToFloat32 } from '../lib/audioPcm';
-import { WorkspaceState } from '../components/types';
+import {
+  computeRmsLevel,
+  float32ToPcm16Base64,
+  pcm16Base64ToFloat32,
+  shouldSuppressEcho,
+} from '../lib/audioPcm';
+import {
+  ArtifactSummary,
+  EvidenceReportItem,
+  RebuiltAppSummary,
+  WorkspaceState,
+} from '../components/types';
+
+export interface RebuiltAppVoicePayload {
+  rebuiltApp: RebuiltAppSummary;
+  report?: EvidenceReportItem;
+  artifacts?: ArtifactSummary[];
+  reports?: EvidenceReportItem[];
+  rebuiltApps?: RebuiltAppSummary[];
+}
+
+export interface IctVoiceDirective {
+  type: 'ict_navigate' | 'ict_run_master_analysis';
+  symbol?: string;
+  timeframe?: string;
+  smtSplit?: boolean;
+}
 
 export type VoiceStatus = 'idle' | 'connecting' | 'live' | 'error';
+export type VoiceLinkMode = 'off' | 'duplex_mic' | 'audio_copilot';
+export type WakeWordStatus = 'off' | 'listening' | 'unsupported';
 export type JarvisVoiceName = 'Charon' | 'Fenrir' | 'Zephyr' | 'Puck' | 'Kore';
 
 export const VOICE_PROFILES: { id: JarvisVoiceName; label: string }[] = [
@@ -13,10 +40,31 @@ export const VOICE_PROFILES: { id: JarvisVoiceName; label: string }[] = [
   { id: 'Puck', label: 'Puck — Energetic Fast' },
 ];
 
-export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
+interface BrowserSpeechRecognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+type SpeechRecognitionCtor = new () => BrowserSpeechRecognition;
+
+export function useJarvisVoice(
+  onStateSync: (state: WorkspaceState) => void,
+  onRebuiltApp?: (payload: RebuiltAppVoicePayload) => void,
+  onIctDirective?: (directive: IctVoiceDirective) => void,
+) {
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus>('idle');
+  const [voiceLinkMode, setVoiceLinkMode] = useState<VoiceLinkMode>('off');
   const [voiceName, setVoiceName] = useState<JarvisVoiceName>('Charon');
   const [muted, setMuted] = useState(false);
+  const [echoGuard, setEchoGuard] = useState(true);
+  const [wakeWordEnabled, setWakeWordEnabled] = useState(false);
+  const [wakeStatus, setWakeStatus] = useState<WakeWordStatus>('off');
   const [micLevel, setMicLevel] = useState(0);
   const [speakerLevel, setSpeakerLevel] = useState(0);
   const [liveInputTranscript, setLiveInputTranscript] = useState('');
@@ -30,16 +78,43 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const recognitionRef = useRef<BrowserSpeechRecognition | null>(null);
+
   const mutedRef = useRef(false);
+  const echoGuardRef = useRef(true);
+  const speakerLevelRef = useRef(0);
+  const lastSpeakerOutputAtRef = useRef(0);
   const onStateSyncRef = useRef(onStateSync);
+  const onRebuiltAppRef = useRef(onRebuiltApp);
+  const onIctDirectiveRef = useRef(onIctDirective);
 
   useEffect(() => {
     onStateSyncRef.current = onStateSync;
   }, [onStateSync]);
 
   useEffect(() => {
+    onRebuiltAppRef.current = onRebuiltApp;
+  }, [onRebuiltApp]);
+
+  useEffect(() => {
+    onIctDirectiveRef.current = onIctDirective;
+  }, [onIctDirective]);
+
+  useEffect(() => {
     mutedRef.current = muted;
   }, [muted]);
+
+  useEffect(() => {
+    echoGuardRef.current = echoGuard;
+  }, [echoGuard]);
+
+  const updateSpeakerLevel = useCallback((level: number) => {
+    speakerLevelRef.current = level;
+    if (level > 0.05) {
+      lastSpeakerOutputAtRef.current = Date.now();
+    }
+    setSpeakerLevel(level);
+  }, []);
 
   const stopPlaybackQueue = useCallback(() => {
     for (const src of activeSourcesRef.current) {
@@ -51,8 +126,8 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
     }
     activeSourcesRef.current.clear();
     nextStartTimeRef.current = 0;
-    setSpeakerLevel(0);
-  }, []);
+    updateSpeakerLevel(0);
+  }, [updateSpeakerLevel]);
 
   const stopVoiceSession = useCallback(() => {
     stopPlaybackQueue();
@@ -84,9 +159,10 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
       wsRef.current = null;
     }
     setMicLevel(0);
-    setSpeakerLevel(0);
+    updateSpeakerLevel(0);
+    setVoiceLinkMode('off');
     setVoiceStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
-  }, [stopPlaybackQueue]);
+  }, [stopPlaybackQueue, updateSpeakerLevel]);
 
   useEffect(() => {
     return () => {
@@ -94,34 +170,37 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
     };
   }, [stopVoiceSession]);
 
-  const schedulePcmPlayback = useCallback((base64Pcm: string) => {
-    const ctx = outputCtxRef.current;
-    if (!ctx) return;
+  const schedulePcmPlayback = useCallback(
+    (base64Pcm: string) => {
+      const ctx = outputCtxRef.current;
+      if (!ctx) return;
 
-    const float32 = pcm16Base64ToFloat32(base64Pcm);
-    if (float32.length === 0) return;
+      const float32 = pcm16Base64ToFloat32(base64Pcm);
+      if (float32.length === 0) return;
 
-    const buffer = ctx.createBuffer(1, float32.length, 24000);
-    buffer.getChannelData(0).set(float32);
+      const buffer = ctx.createBuffer(1, float32.length, 24000);
+      buffer.getChannelData(0).set(float32);
 
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
 
-    const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.01, nextStartTimeRef.current);
-    nextStartTimeRef.current = startAt + buffer.duration;
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.01, nextStartTimeRef.current);
+      nextStartTimeRef.current = startAt + buffer.duration;
 
-    setSpeakerLevel(Math.max(0.25, computeRmsLevel(float32)));
-    activeSourcesRef.current.add(source);
-    source.onended = () => {
-      activeSourcesRef.current.delete(source);
-      if (activeSourcesRef.current.size === 0) {
-        setSpeakerLevel(0);
-      }
-    };
-    source.start(startAt);
-  }, []);
+      updateSpeakerLevel(Math.max(0.25, computeRmsLevel(float32)));
+      activeSourcesRef.current.add(source);
+      source.onended = () => {
+        activeSourcesRef.current.delete(source);
+        if (activeSourcesRef.current.size === 0) {
+          updateSpeakerLevel(0);
+        }
+      };
+      source.start(startAt);
+    },
+    [updateSpeakerLevel],
+  );
 
   const startVoiceSession = useCallback(async () => {
     if (voiceStatus === 'connecting' || voiceStatus === 'live') return;
@@ -230,11 +309,20 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
           audio?: string;
           text?: string;
           error?: string;
+          symbol?: string;
+          timeframe?: string;
+          smtSplit?: boolean;
           state?: WorkspaceState;
+          rebuiltApp?: RebuiltAppSummary;
+          report?: EvidenceReportItem;
+          artifacts?: ArtifactSummary[];
+          reports?: EvidenceReportItem[];
+          rebuiltApps?: RebuiltAppSummary[];
         };
 
         if (msg.type === 'ready') {
           setVoiceStatus('live');
+          setVoiceLinkMode('duplex_mic');
           const source = inputCtx.createMediaStreamSource(micStream);
           const processor = inputCtx.createScriptProcessor(4096, 1, 1);
           processorRef.current = processor;
@@ -246,7 +334,18 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
               setMicLevel(0);
               return;
             }
-            setMicLevel(computeRmsLevel(channel));
+            const rms = computeRmsLevel(channel);
+            const suppressed = shouldSuppressEcho({
+              echoGuardEnabled: echoGuardRef.current,
+              micLevel: rms,
+              speakerLevel: speakerLevelRef.current,
+              msSinceSpeakerOutput: Date.now() - lastSpeakerOutputAtRef.current,
+            });
+            if (suppressed) {
+              setMicLevel(0);
+              return;
+            }
+            setMicLevel(rms);
             const audioB64 = float32ToPcm16Base64(channel);
             ws.send(JSON.stringify({ type: 'audio', audio: audioB64 }));
           };
@@ -267,6 +366,21 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
           stopPlaybackQueue();
         } else if (msg.type === 'state_sync' && msg.state) {
           onStateSyncRef.current(msg.state);
+        } else if (msg.type === 'ict_navigate' || msg.type === 'ict_run_master_analysis') {
+          onIctDirectiveRef.current?.({
+            type: msg.type,
+            symbol: msg.symbol,
+            timeframe: msg.timeframe,
+            smtSplit: msg.smtSplit,
+          });
+        } else if (msg.type === 'rebuilt_app' && msg.rebuiltApp) {
+          onRebuiltAppRef.current?.({
+            rebuiltApp: msg.rebuiltApp,
+            report: msg.report,
+            artifacts: msg.artifacts,
+            reports: msg.reports,
+            rebuiltApps: msg.rebuiltApps,
+          });
         } else if (msg.type === 'error') {
           setVoiceError(msg.error ?? 'Voice session error.');
           setVoiceStatus('error');
@@ -284,10 +398,191 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
     };
 
     ws.onclose = () => {
-      setVoiceStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
-      stopPlaybackQueue();
+      stopVoiceSession();
     };
   }, [schedulePcmPlayback, stopPlaybackQueue, stopVoiceSession, voiceName, voiceStatus]);
+
+  // Text + Live Chart Vision -> Spoken Audio Co-Pilot session (works even when iframe blocks microphone)
+  const startAudioCoPilotSession = useCallback(async () => {
+    if (voiceStatus === 'connecting' || voiceStatus === 'live') return;
+    setVoiceError(null);
+    setLiveInputTranscript('');
+    setLiveOutputTranscript('');
+    setVoiceStatus('connecting');
+
+    const outputCtx = new AudioContext({ sampleRate: 24000 });
+    outputCtxRef.current = outputCtx;
+    try {
+      await outputCtx.resume();
+    } catch {
+      // AudioContext may already be active
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/voice?voice=${encodeURIComponent(voiceName)}`);
+    wsRef.current = ws;
+
+    ws.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data) as {
+          type?: string;
+          audio?: string;
+          text?: string;
+          error?: string;
+          symbol?: string;
+          timeframe?: string;
+          smtSplit?: boolean;
+          state?: WorkspaceState;
+          rebuiltApp?: RebuiltAppSummary;
+          report?: EvidenceReportItem;
+          artifacts?: ArtifactSummary[];
+          reports?: EvidenceReportItem[];
+          rebuiltApps?: RebuiltAppSummary[];
+        };
+
+        if (msg.type === 'ready') {
+          setVoiceStatus('live');
+          setVoiceLinkMode('audio_copilot');
+        } else if (msg.type === 'audio' && msg.audio) {
+          schedulePcmPlayback(msg.audio);
+        } else if (msg.type === 'output_transcript' && msg.text) {
+          setLiveOutputTranscript((prev) => (prev + msg.text).slice(-2000));
+        } else if (msg.type === 'turn_complete') {
+          setTimeout(() => {
+            setLiveInputTranscript('');
+          }, 1500);
+        } else if (msg.type === 'interrupted') {
+          stopPlaybackQueue();
+        } else if (msg.type === 'state_sync' && msg.state) {
+          onStateSyncRef.current(msg.state);
+        } else if (msg.type === 'ict_navigate' || msg.type === 'ict_run_master_analysis') {
+          onIctDirectiveRef.current?.({
+            type: msg.type,
+            symbol: msg.symbol,
+            timeframe: msg.timeframe,
+            smtSplit: msg.smtSplit,
+          });
+        } else if (msg.type === 'rebuilt_app' && msg.rebuiltApp) {
+          onRebuiltAppRef.current?.({
+            rebuiltApp: msg.rebuiltApp,
+            report: msg.report,
+            artifacts: msg.artifacts,
+            reports: msg.reports,
+            rebuiltApps: msg.rebuiltApps,
+          });
+        } else if (msg.type === 'error') {
+          setVoiceError(msg.error ?? 'Live Co-Pilot session error.');
+          setVoiceStatus('error');
+          stopVoiceSession();
+        }
+      } catch {
+        // Ignore malformed server frame
+      }
+    };
+
+    ws.onerror = () => {
+      setVoiceError('WebSocket Co-Pilot connection failed.');
+      setVoiceStatus('error');
+      stopVoiceSession();
+    };
+
+    ws.onclose = () => {
+      stopVoiceSession();
+    };
+  }, [schedulePcmPlayback, stopPlaybackQueue, stopVoiceSession, voiceName, voiceStatus]);
+
+  // Mark-LVII "Hey JARVIS" hands-free wake-word listener (browser SpeechRecognition when idle)
+  useEffect(() => {
+    if (!wakeWordEnabled || voiceStatus !== 'idle') {
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.onend = null;
+          recognitionRef.current.stop();
+        } catch {
+          // Ignore stop errors
+        }
+        recognitionRef.current = null;
+      }
+      if (!wakeWordEnabled) setWakeStatus('off');
+      return;
+    }
+
+    const win = window as unknown as {
+      SpeechRecognition?: SpeechRecognitionCtor;
+      webkitSpeechRecognition?: SpeechRecognitionCtor;
+    };
+    const Ctor = win.SpeechRecognition ?? win.webkitSpeechRecognition;
+    if (!Ctor) {
+      setWakeStatus('unsupported');
+      setWakeWordEnabled(false);
+      setVoiceError('Wake-word listener requires browser SpeechRecognition (Chromium/Edge/Safari).');
+      return;
+    }
+
+    let cancelled = false;
+    const rec = new Ctor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = 'en-US';
+    recognitionRef.current = rec;
+
+    rec.onresult = (ev) => {
+      let heard = '';
+      for (let i = 0; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        if (res?.[0]?.transcript) {
+          heard += ' ' + res[0].transcript;
+        }
+      }
+      const lower = heard.toLowerCase();
+      if (lower.includes('hey jarvis') || /\bjarvis\b/.test(lower)) {
+        cancelled = true;
+        try {
+          rec.onend = null;
+          rec.stop();
+        } catch {
+          // Ignore stop error
+        }
+        void startVoiceSession();
+      }
+    };
+
+    rec.onerror = (ev) => {
+      if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+        cancelled = true;
+        setWakeWordEnabled(false);
+        setWakeStatus('off');
+      }
+    };
+
+    rec.onend = () => {
+      if (!cancelled) {
+        try {
+          rec.start();
+        } catch {
+          // Ignore restart race
+        }
+      }
+    };
+
+    try {
+      rec.start();
+      setWakeStatus('listening');
+    } catch {
+      setWakeStatus('off');
+    }
+
+    return () => {
+      cancelled = true;
+      try {
+        rec.onend = null;
+        rec.stop();
+      } catch {
+        // Ignore cleanup stop errors
+      }
+      recognitionRef.current = null;
+    };
+  }, [wakeWordEnabled, voiceStatus, startVoiceSession]);
 
   const speakTextReply = useCallback(
     async (text: string) => {
@@ -303,16 +598,16 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
           return;
         }
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-        setSpeakerLevel(0.75);
-        audio.onended = () => setSpeakerLevel(0);
-        audio.onerror = () => setSpeakerLevel(0);
+        updateSpeakerLevel(0.75);
+        audio.onended = () => updateSpeakerLevel(0);
+        audio.onerror = () => updateSpeakerLevel(0);
         await audio.play();
       } catch (err) {
         setVoiceError(err instanceof Error ? err.message : 'Unable to play voice reply.');
-        setSpeakerLevel(0);
+        updateSpeakerLevel(0);
       }
     },
-    [voiceName],
+    [voiceName, updateSpeakerLevel],
   );
 
   const sendLiveVoiceText = useCallback((text: string) => {
@@ -323,20 +618,49 @@ export function useJarvisVoice(onStateSync: (state: WorkspaceState) => void) {
     return true;
   }, []);
 
+  const sendLiveVisionFrame = useCallback(
+    (
+      dataBase64: string,
+      mimeType = 'image/jpeg',
+      options?: { contextNote?: string; announce?: boolean },
+    ) => {
+      if (!dataBase64 || wsRef.current?.readyState !== WebSocket.OPEN) return false;
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'image',
+          data: dataBase64,
+          mimeType,
+          contextNote: options?.contextNote,
+          announce: Boolean(options?.announce),
+        }),
+      );
+      return true;
+    },
+    [],
+  );
+
   return {
     voiceStatus,
+    voiceLinkMode,
     voiceName,
     setVoiceName,
     muted,
     setMuted,
+    echoGuard,
+    setEchoGuard,
+    wakeWordEnabled,
+    setWakeWordEnabled,
+    wakeStatus,
     micLevel,
     speakerLevel,
     liveInputTranscript,
     liveOutputTranscript,
     voiceError,
     startVoiceSession,
+    startAudioCoPilotSession,
     stopVoiceSession,
     speakTextReply,
     sendLiveVoiceText,
+    sendLiveVisionFrame,
   };
 }

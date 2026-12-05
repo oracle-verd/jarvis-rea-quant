@@ -5,6 +5,7 @@ import {
   type Candle,
   getNyKillzoneStatus,
   isDerivSyntheticSymbol,
+  isWeltradeSymbol,
   normalizeTradingViewSymbol,
   TV_SYMBOL_PRESETS,
 } from './ictDexter.ts';
@@ -87,7 +88,7 @@ export interface ScannerAssetSnapshot {
   assetClass: WatchlistAssetSpec['assetClass'];
   correlatedSymbol: string;
   timeframe: string;
-  source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'weltrade' | 'unavailable';
   precision: number;
   lastPrice: number | null;
   changePct: number;
@@ -449,7 +450,7 @@ export function scoreScannerAsset(params: {
     score += 1;
   }
 
-  if (ny.isActiveWindow || isDerivSyntheticSymbol(spec.symbol)) {
+  if (ny.isActiveWindow || isDerivSyntheticSymbol(spec.symbol) || isWeltradeSymbol(spec.symbol)) {
     score += 1;
   }
 
@@ -522,7 +523,7 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
   const safeCapital = Math.max(100, config.accountCapital || 100000);
   const symbol = normalizeTradingViewSymbol(config.symbol);
   const precision = inferAssetPrecision(symbol, candles[candles.length - 1]?.close);
-  const isSynthetic = isDerivSyntheticSymbol(symbol);
+  const isSynthetic = isDerivSyntheticSymbol(symbol) || isWeltradeSymbol(symbol);
 
   if (candles.length < 30) {
     return {

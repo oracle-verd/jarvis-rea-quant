@@ -41,7 +41,9 @@ import {
   fetchFull8TfTelemetrySnapshot,
   fetchLiveMtfPairSnapshot,
   fetchLiveOhlcvCandles,
+  fetchWeltradeSymbolsCatalog,
 } from './server/marketDataService.ts';
+import { exportFullVaultSnapshot, restoreVaultSnapshot } from './server/vaultPersistence.ts';
 import {
   evaluateUnifiedDayTraderSuite,
   getDayTraderSkillStatus,
@@ -154,6 +156,7 @@ async function startServer() {
     const workspaceList = listWorkspacesSummary();
     const ny = getNyKillzoneStatus();
     const telemetry = getHostTelemetry();
+    const hub = readAutonomousHubState();
 
     res.json({
       ok: true,
@@ -167,11 +170,50 @@ async function startServer() {
       activeWorkspace,
       workspaces: workspaceList.workspaces,
       capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+      autonomousHub: {
+        continuousLoopEnabled: hub.continuousLoopEnabled,
+        cycleCount: hub.cycleCount,
+        lastCycleUtc: hub.lastCycleUtc,
+      },
     });
   });
 
   app.get('/api/telemetry', (_req, res) => {
     res.json({ ok: true, telemetry: getHostTelemetry() });
+  });
+
+  // Zero-Reset Full Vault Snapshot & Restore Routes
+  app.get('/api/vault/snapshot', (_req, res) => {
+    try {
+      const exported = exportFullVaultSnapshot();
+      res.json({ ok: true, ...exported });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to export vault snapshot.',
+      });
+    }
+  });
+
+  app.post('/api/vault/restore', (req, res) => {
+    try {
+      const payload = req.body?.snapshot && typeof req.body.snapshot === 'object' ? req.body.snapshot : req.body;
+      if (!payload || typeof payload !== 'object') {
+        res.status(400).json({ ok: false, error: 'Valid vault snapshot object is required.' });
+        return;
+      }
+      const restored = restoreVaultSnapshot(payload);
+      appendCommand(
+        'SYSTEM',
+        `Vault synchronized (${restored.mergedWorkspacesCount} workspace(s), ${restored.mergedOpenPositionsCount} open position(s), ${restored.mergedDossiersCount} IPDA dossier(s)).`,
+      );
+      res.json({ ok: true, ...restored });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to restore vault snapshot.',
+      });
+    }
   });
 
   // Mark-LVII Persistent Memory Routes
@@ -913,6 +955,19 @@ async function startServer() {
     }
   });
 
+  app.get('/api/ict/weltrade/symbols', async (_req, res) => {
+    try {
+      const symbols = await fetchWeltradeSymbolsCatalog();
+      res.json({ ok: true, count: symbols.length, symbols });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        symbols: [],
+        error: err instanceof Error ? err.message : 'Failed to fetch Weltrade symbol catalog.',
+      });
+    }
+  });
+
   app.get('/api/ict/live-candles', async (req, res) => {
     try {
       const symbol = String(req.query.symbol ?? 'CAPITALCOM:US100');
@@ -1553,11 +1608,22 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+  attachVoiceLiveServer(httpServer);
+
   // Vite middleware in dev; static dist/ in production
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        port: PORT,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: { server: httpServer },
+        watch: hmrDisabled ? null : {},
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1568,9 +1634,6 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
-
-  const httpServer = http.createServer(app);
-  attachVoiceLiveServer(httpServer);
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`JARVIS Mark-LVI Command Center listening on http://0.0.0.0:${PORT}`);

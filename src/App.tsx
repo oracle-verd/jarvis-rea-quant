@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { User } from 'firebase/auth';
 import { AutomationMemoryView } from './components/AutomationMemoryView';
 import { BacktestTrainingView } from './components/BacktestTrainingView';
 import { CoreCommandView } from './components/CoreCommandView';
@@ -25,15 +26,29 @@ import {
   RebuiltAppSummary,
   ThemeMode,
   TradingWorkspace,
+  VaultSyncStatus,
   WorkspaceCapitalMetrics,
   WorkspaceState,
   WorkspaceSummaryItem,
 } from './components/types';
 import { IctVoiceDirective, useJarvisVoice } from './hooks/useJarvisVoice';
 import { BacktestResult } from './lib/backtestEngine';
+import {
+  loadSnapshotFromFirestoreVault,
+  saveSnapshotToFirestoreVault,
+  signInCloudVaultGoogle,
+  signOutCloudVault,
+  subscribeVaultAuth,
+} from './lib/firebase';
 import { getNyKillzoneStatus } from './lib/ictDexter';
+import { loadLocalVaultSnapshot, saveLocalVaultSnapshot } from './lib/idbVault';
 import { RuleWeightRecord, TradeRecord } from './lib/learningJournal';
 import { MARK57_ACCENTS, Mark57AccentId } from './lib/mark57Protocol';
+import {
+  computeVaultFingerprint,
+  type JarvisVaultSnapshot,
+  snapshotHasMeaningfulActivity,
+} from './lib/vaultMerge';
 
 const EMPTY_STATS: JournalStats = {
   totalTrades: 0,
@@ -75,6 +90,27 @@ export default function App() {
   const [togglingSandbox, setTogglingSandbox] = useState(false);
   const [autoSpeakReplies, setAutoSpeakReplies] = useState(false);
   const [ictDirective, setIctDirective] = useState<{ nonce: number; directive: IctVoiceDirective } | null>(null);
+  const [vaultUser, setVaultUser] = useState<User | null>(null);
+  const [vaultStatus, setVaultStatus] = useState<VaultSyncStatus>({
+    userEmail: null,
+    userDisplayName: null,
+    signedIn: false,
+    syncing: false,
+    localSaved: false,
+    cloudSaved: false,
+    lastSyncedUtc: null,
+    lastHash: null,
+    autonomousCycles: 0,
+    lastAutonomousCycleUtc: null,
+    openPositionsCount: 0,
+    dossiersCount: 0,
+    error: null,
+  });
+
+  const vaultUserRef = useRef<User | null>(null);
+  vaultUserRef.current = vaultUser;
+  const lastMirroredHashRef = useRef<string | null>(null);
+  const lastCloudHashRef = useRef<string | null>(null);
 
   const activeAccent = MARK57_ACCENTS.find((a) => a.id === accentId) ?? MARK57_ACCENTS[0];
 
@@ -170,60 +206,268 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    async function loadAll() {
-      const [stateResp, wsResp, btResp, logsResp, journalResp] = await Promise.all([
-        fetch('/api/state'),
-        fetch('/api/workspaces'),
-        fetch('/api/backtest/state'),
-        fetch('/api/rea/logs'),
-        fetch('/api/journal'),
-      ]);
-      if (stateResp.ok) {
-        const boot = (await stateResp.json()) as AppBootstrapPayload;
-        setWorkspaceState(boot.state);
-        setArtifacts(boot.artifacts);
-        setJournalStats(boot.journalStats);
-        if (boot.rebuiltApps) {
-          setRebuiltApps(boot.rebuiltApps);
-        }
-        if (boot.telemetry) {
-          setTelemetry(boot.telemetry);
-        }
-        if (boot.activeWorkspace) {
-          setActiveWorkspace(boot.activeWorkspace);
-        }
-        if (boot.workspaces) {
-          setWorkspaces(boot.workspaces);
-        }
-        if (boot.capitalMetrics) {
-          setCapitalMetrics(boot.capitalMetrics);
-        }
-      }
-      if (wsResp.ok) {
-        const wsData = await wsResp.json();
-        if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
-        if (wsData.workspaces) setWorkspaces(wsData.workspaces);
-        if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
-        if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
-      }
-      if (btResp.ok) {
-        const btData = await btResp.json();
-        if (btData.latestBacktest) setLatestBacktest(btData.latestBacktest);
-      }
-      if (logsResp.ok) {
-        const logData = await logsResp.json();
-        setReports(logData.reports ?? []);
-      }
-      if (journalResp.ok) {
-        const jData = (await journalResp.json()) as JournalPayload;
-        setTrades(jData.trades);
-        setRuleWeights(jData.ruleWeights);
-        setJournalStats(jData.stats);
+  const loadAll = useCallback(async () => {
+    const [stateResp, wsResp, btResp, logsResp, journalResp] = await Promise.all([
+      fetch('/api/state'),
+      fetch('/api/workspaces'),
+      fetch('/api/backtest/state'),
+      fetch('/api/rea/logs'),
+      fetch('/api/journal'),
+    ]);
+    if (stateResp.ok) {
+      const boot = (await stateResp.json()) as AppBootstrapPayload & {
+        autonomousHub?: { continuousLoopEnabled?: boolean; cycleCount?: number; lastCycleUtc?: string | null };
+      };
+      setWorkspaceState(boot.state);
+      setArtifacts(boot.artifacts);
+      setJournalStats(boot.journalStats);
+      if (boot.rebuiltApps) setRebuiltApps(boot.rebuiltApps);
+      if (boot.telemetry) setTelemetry(boot.telemetry);
+      if (boot.activeWorkspace) setActiveWorkspace(boot.activeWorkspace);
+      if (boot.workspaces) setWorkspaces(boot.workspaces);
+      if (boot.capitalMetrics) setCapitalMetrics(boot.capitalMetrics);
+      if (boot.autonomousHub) {
+        setVaultStatus((prev) => ({
+          ...prev,
+          autonomousCycles: boot.autonomousHub?.cycleCount ?? prev.autonomousCycles,
+          lastAutonomousCycleUtc: boot.autonomousHub?.lastCycleUtc ?? prev.lastAutonomousCycleUtc,
+        }));
       }
     }
-    void loadAll();
+    if (wsResp.ok) {
+      const wsData = await wsResp.json();
+      if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
+      if (wsData.workspaces) setWorkspaces(wsData.workspaces);
+      if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
+      if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
+    }
+    if (btResp.ok) {
+      const btData = await btResp.json();
+      if (btData.latestBacktest) setLatestBacktest(btData.latestBacktest);
+    }
+    if (logsResp.ok) {
+      const logData = await logsResp.json();
+      setReports(logData.reports ?? []);
+    }
+    if (journalResp.ok) {
+      const jData = (await journalResp.json()) as JournalPayload;
+      setTrades(jData.trades);
+      setRuleWeights(jData.ruleWeights);
+      setJournalStats(jData.stats);
+    }
   }, []);
+
+  const syncVaultNow = useCallback(
+    async (opts?: { userOverride?: User | null; forceCloud?: boolean }) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      const targetUser = opts?.userOverride !== undefined ? opts.userOverride : vaultUserRef.current;
+
+      setVaultStatus((prev) => ({ ...prev, syncing: true, error: null }));
+      try {
+        const resp = await fetch('/api/vault/snapshot');
+        if (!resp.ok) throw new Error('Failed to fetch vault snapshot from server.');
+        const data = (await resp.json()) as {
+          ok: boolean;
+          snapshot?: JarvisVaultSnapshot;
+        };
+        if (!data.ok || !data.snapshot) return;
+
+        const snap = data.snapshot;
+        const fp = computeVaultFingerprint(snap);
+        const openPos = snap.workspaces.reduce(
+          (acc, ws) => acc + ws.paperPositions.filter((p) => p.status === 'OPEN').length,
+          0,
+        );
+        const dossiersCount = Object.keys(snap.assetDossiers).length;
+
+        if (fp !== lastMirroredHashRef.current) {
+          await saveLocalVaultSnapshot(snap);
+          lastMirroredHashRef.current = fp;
+        }
+
+        let cloudOk = Boolean(targetUser && lastCloudHashRef.current === fp);
+        if (targetUser && (opts?.forceCloud || fp !== lastCloudHashRef.current)) {
+          await saveSnapshotToFirestoreVault(targetUser, snap);
+          lastCloudHashRef.current = fp;
+          cloudOk = true;
+        }
+
+        setVaultStatus((prev) => ({
+          ...prev,
+          signedIn: Boolean(targetUser),
+          userEmail: targetUser?.email ?? null,
+          userDisplayName: targetUser?.displayName ?? null,
+          syncing: false,
+          localSaved: true,
+          cloudSaved: cloudOk,
+          lastSyncedUtc: new Date().toISOString(),
+          lastHash: fp,
+          autonomousCycles: snap.autonomousHub.cycleCount,
+          lastAutonomousCycleUtc: snap.autonomousHub.lastCycleUtc,
+          openPositionsCount: openPos,
+          dossiersCount,
+          error: null,
+        }));
+      } catch (err) {
+        setVaultStatus((prev) => ({
+          ...prev,
+          syncing: false,
+          error: err instanceof Error ? err.message : 'Vault sync error',
+        }));
+      }
+    },
+    [],
+  );
+
+  // Initial Zero-Reset Boot Sequence:
+  // 1. Check IndexedDB local vault vs fresh server snapshot and restore missing state
+  // 2. Load UI state
+  // 3. Mirror updated snapshot cleanly
+  useEffect(() => {
+    let active = true;
+    async function bootVaultAndState() {
+      try {
+        const [localSnap, serverResp] = await Promise.all([
+          loadLocalVaultSnapshot(),
+          fetch('/api/vault/snapshot').catch(() => null),
+        ]);
+        if (localSnap && serverResp && serverResp.ok) {
+          const serverData = (await serverResp.json()) as {
+            ok: boolean;
+            snapshot?: JarvisVaultSnapshot;
+          };
+          if (
+            serverData.ok &&
+            serverData.snapshot &&
+            snapshotHasMeaningfulActivity(localSnap) &&
+            computeVaultFingerprint(localSnap) !== computeVaultFingerprint(serverData.snapshot)
+          ) {
+            await fetch('/api/vault/restore', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ snapshot: localSnap }),
+            });
+          }
+        }
+      } catch {
+        // Proceed with server state if IndexedDB restore encounters a transient error
+      }
+
+      if (!active) return;
+      await loadAll();
+      if (!active) return;
+      await syncVaultNow();
+    }
+    void bootVaultAndState();
+    return () => {
+      active = false;
+    };
+  }, [loadAll, syncVaultNow]);
+
+  // Subscribe to Firebase Auth & pull/merge Cloud Vault on sign-in
+  useEffect(() => {
+    const unsub = subscribeVaultAuth((user) => {
+      setVaultUser(user);
+      setVaultStatus((prev) => ({
+        ...prev,
+        signedIn: Boolean(user),
+        userEmail: user?.email ?? null,
+        userDisplayName: user?.displayName ?? null,
+        cloudSaved: user ? prev.cloudSaved : false,
+      }));
+      if (!user) return;
+
+      void (async () => {
+        setVaultStatus((prev) => ({ ...prev, syncing: true, error: null }));
+        try {
+          const cloudSnap = await loadSnapshotFromFirestoreVault(user);
+          if (cloudSnap) {
+            await fetch('/api/vault/restore', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ snapshot: cloudSnap }),
+            });
+            await loadAll();
+          }
+          await syncVaultNow({ userOverride: user, forceCloud: !cloudSnap });
+        } catch (err) {
+          setVaultStatus((prev) => ({
+            ...prev,
+            syncing: false,
+            error: err instanceof Error ? err.message : 'Cloud Vault restore error',
+          }));
+        }
+      })();
+    });
+    return () => unsub();
+  }, [loadAll, syncVaultNow]);
+
+  // Periodic background auto-mirror (no-op when fingerprint unchanged)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void syncVaultNow();
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [syncVaultNow]);
+
+  async function handleSignInCloudVault() {
+    try {
+      const user = await signInCloudVaultGoogle();
+      if (user) {
+        await syncVaultNow({ userOverride: user });
+      }
+    } catch (err) {
+      setVaultStatus((prev) => ({
+        ...prev,
+        error: err instanceof Error ? err.message : 'Google Cloud sign-in canceled or failed.',
+      }));
+    }
+  }
+
+  async function handleSignOutCloudVault() {
+    await signOutCloudVault();
+    lastCloudHashRef.current = null;
+  }
+
+  async function handleExportVaultJson() {
+    const resp = await fetch('/api/vault/snapshot');
+    if (!resp.ok) return;
+    const data = (await resp.json()) as { snapshot?: JarvisVaultSnapshot };
+    if (!data.snapshot) return;
+    const blob = new Blob([JSON.stringify(data.snapshot, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `jarvis-vault-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleImportVaultJson(rawJson: string): Promise<{ ok: boolean; message: string }> {
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<JarvisVaultSnapshot>;
+      const resp = await fetch('/api/vault/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ snapshot: parsed }),
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        return { ok: false, message: data.error ?? 'Vault restore rejected payload.' };
+      }
+      await loadAll();
+      await syncVaultNow({ forceCloud: true });
+      return {
+        ok: true,
+        message: `Restored vault snapshot (${data.openPositionsCount ?? 0} open positions, ${data.dossiersCount ?? 0} asset dossiers).`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        message: err instanceof Error ? err.message : 'Invalid JSON backup file.',
+      };
+    }
+  }
 
   async function handleSwitchWorkspace(workspaceId: string) {
     const resp = await fetch('/api/workspaces/switch', {
@@ -411,6 +655,18 @@ export default function App() {
           togglingSandbox={togglingSandbox}
           voiceStatus={voice.voiceStatus}
           onToggleVoice={handleToggleTopBarVoice}
+          vaultStatus={vaultStatus}
+          onVaultAction={() => {
+            if (vaultStatus.signedIn) {
+              setActiveSection('automation');
+            } else {
+              void handleSignInCloudVault();
+            }
+          }}
+          onReconnectResync={() => {
+            void loadAll();
+            void syncVaultNow();
+          }}
         />
 
         <main className="flex-1 p-4 sm:p-5 md:p-6 max-w-[1440px] w-full mx-auto">
@@ -578,7 +834,18 @@ export default function App() {
           )}
 
           {activeSection === 'automation' && (
-            <AutomationMemoryView onStateNote={() => void refreshTelemetry()} />
+            <AutomationMemoryView
+              onStateNote={() => {
+                void refreshTelemetry();
+                void syncVaultNow();
+              }}
+              vaultStatus={vaultStatus}
+              onSignInCloudVault={handleSignInCloudVault}
+              onSignOutCloudVault={handleSignOutCloudVault}
+              onSyncVaultNow={() => syncVaultNow({ forceCloud: true })}
+              onExportVaultJson={handleExportVaultJson}
+              onImportVaultJson={handleImportVaultJson}
+            />
           )}
         </main>
       </div>

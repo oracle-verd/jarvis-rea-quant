@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   getNyKillzoneStatus,
   isDerivSyntheticSymbol,
+  isWeltradeSymbol,
   normalizeTradingViewSymbol,
   type Candle,
 } from '../src/lib/ictDexter.ts';
@@ -87,6 +88,14 @@ export function getAssetDossier(rawSymbol: string): AssetDossier | null {
 export function listAssetDossiers(): AssetDossier[] {
   const ledger = readLedgerFile();
   return Object.values(ledger.dossiers).sort((a, b) => b.updatedAtUtc.localeCompare(a.updatedAtUtc));
+}
+
+export function exportAssetDossiersMap(): Record<string, AssetDossier> {
+  return readLedgerFile().dossiers;
+}
+
+export function replaceAssetDossiersMap(dossiers: Record<string, AssetDossier>): void {
+  writeLedgerFile({ dossiers });
 }
 
 export function listAssetDossierSummaries(): AssetDossierSummary[] {
@@ -312,7 +321,7 @@ export async function verifyAssetWithLiveMarket(
 
   const evalFeed = feed1m.ok && feed1m.candles.length >= 5 ? feed1m : pair5m.primary;
   const candles: Candle[] = evalFeed.ok ? evalFeed.candles : [];
-  const precision = evalFeed.precision ?? (isDerivSyntheticSymbol(symbol) ? 2 : 4);
+  const precision = evalFeed.precision ?? (isDerivSyntheticSymbol(symbol) || isWeltradeSymbol(symbol) ? 2 : 4);
   const lastPrice = candles.length > 0 ? candles[candles.length - 1].close : dossier.lastKnownPrice;
 
   if (lastPrice !== null && Number.isFinite(lastPrice)) {

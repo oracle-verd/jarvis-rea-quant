@@ -244,7 +244,7 @@ function buildSeedWorkspaces(): WorkspacesRootFile {
   };
 }
 
-function readWorkspacesRoot(): WorkspacesRootFile {
+export function readWorkspacesRoot(): WorkspacesRootFile {
   const filePath = getWorkspacesFilePath();
   if (!fs.existsSync(filePath)) {
     const seeded = buildSeedWorkspaces();
@@ -266,8 +266,15 @@ function readWorkspacesRoot(): WorkspacesRootFile {
   }
 }
 
-function writeWorkspacesRoot(root: WorkspacesRootFile): WorkspacesRootFile {
+export function writeWorkspacesRoot(root: WorkspacesRootFile): WorkspacesRootFile {
   fs.writeFileSync(getWorkspacesFilePath(), JSON.stringify(root, null, 2), 'utf8');
+  return root;
+}
+
+export function replaceWorkspacesRoot(root: WorkspacesRootFile): WorkspacesRootFile {
+  writeWorkspacesRoot(root);
+  const active = root.workspaces.find((w) => w.id === root.activeWorkspaceId) ?? root.workspaces[0];
+  if (active) syncActiveWorkspaceJournalToGlobalStore(active);
   return root;
 }
 

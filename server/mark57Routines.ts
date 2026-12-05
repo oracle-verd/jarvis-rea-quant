@@ -55,7 +55,7 @@ export function listRoutines(): JarvisRoutine[] {
   }
 }
 
-function saveRoutines(routines: JarvisRoutine[]): JarvisRoutine[] {
+export function saveRoutines(routines: JarvisRoutine[]): JarvisRoutine[] {
   fs.writeFileSync(getRoutinesPath(), JSON.stringify(routines, null, 2), 'utf8');
   return routines;
 }

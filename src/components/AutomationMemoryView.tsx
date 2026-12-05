@@ -1,16 +1,24 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   BellRing,
   BrainCircuit,
   Clock,
+  Cloud,
+  CloudOff,
+  Download,
+  HardDrive,
   ListTodo,
+  LogIn,
+  LogOut,
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Square,
   Trash2,
+  Upload,
 } from 'lucide-react';
 import { RoutineRule } from '../lib/mark57Protocol';
 import {
@@ -19,6 +27,7 @@ import {
   MemoryCategory,
   MemoryEntryItem,
   TelegramConfigStatus,
+  VaultSyncStatus,
 } from './types';
 
 const MEMORY_CATEGORIES: MemoryCategory[] = [
@@ -32,9 +41,23 @@ const MEMORY_CATEGORIES: MemoryCategory[] = [
 
 interface AutomationMemoryViewProps {
   onStateNote?: () => void;
+  vaultStatus?: VaultSyncStatus;
+  onSignInCloudVault?: () => Promise<void>;
+  onSignOutCloudVault?: () => Promise<void>;
+  onSyncVaultNow?: () => Promise<void>;
+  onExportVaultJson?: () => Promise<void>;
+  onImportVaultJson?: (rawJson: string) => Promise<{ ok: boolean; message: string }>;
 }
 
-export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps) {
+export function AutomationMemoryView({
+  onStateNote,
+  vaultStatus,
+  onSignInCloudVault,
+  onSignOutCloudVault,
+  onSyncVaultNow,
+  onExportVaultJson,
+  onImportVaultJson,
+}: AutomationMemoryViewProps) {
   const [memories, setMemories] = useState<MemoryEntryItem[]>([]);
   const [memSearch, setMemSearch] = useState('');
   const [memCategory, setMemCategory] = useState<MemoryCategory>('preferences');
@@ -351,6 +374,21 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
     }
   }
 
+  async function handleVaultFileImport(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file || !onImportVaultJson) return;
+    try {
+      const text = await file.text();
+      const res = await onImportVaultJson(text);
+      setFeedback(res.message);
+      if (res.ok) {
+        void loadAll(memSearch);
+      }
+    } finally {
+      e.target.value = '';
+    }
+  }
+
   return (
     <div className="space-y-6" data-testid="automation-memory-view">
       <div>
@@ -358,7 +396,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
           Memory Vault, Autonomous Daemons &amp; Alert Webhooks
         </div>
         <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#161B18] dark:text-[#E8ECE9] tracking-tight">
-          JARVIS Memory, Background Workers, Routines &amp; Telegram Alerts
+          JARVIS Zero-Reset Vault, Background Workers, Routines &amp; Alerts
         </h1>
       </div>
 
@@ -366,6 +404,133 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
         <div role="status" className="ac-surface rounded-xl px-4 py-2.5 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
           {feedback}
         </div>
+      )}
+
+      {/* -1. Zero-Reset Cloud & Offline Persistence Vault */}
+      {vaultStatus && (
+        <section
+          data-testid="zero-reset-vault-section"
+          className="ac-surface rounded-2xl p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              {vaultStatus.signedIn ? (
+                <Cloud className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              ) : (
+                <CloudOff className="w-4 h-4 text-amber-500" aria-hidden="true" />
+              )}
+              <div>
+                <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                  Zero-Reset Cloud &amp; Offline Persistence Vault
+                </h3>
+                <p className="text-xs text-[#646D67] dark:text-[#8E9892]">
+                  Preserves open paper trades, IPDA dossiers, backtests, memories, and routines across app updates and restarts via IndexedDB + Firebase Cloud Vault.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {vaultStatus.signedIn ? (
+                onSignOutCloudVault && (
+                  <button
+                    type="button"
+                    data-testid="vault-signout-btn"
+                    onClick={() => void onSignOutCloudVault()}
+                    className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    Sign Out ({vaultStatus.userDisplayName ?? vaultStatus.userEmail ?? 'Google'})
+                  </button>
+                )
+              ) : (
+                onSignInCloudVault && (
+                  <button
+                    type="button"
+                    data-testid="vault-signin-btn"
+                    onClick={() => void onSignInCloudVault()}
+                    className="ac-primary-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+                  >
+                    <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+                    Sign In with Google Cloud Vault
+                  </button>
+                )
+              )}
+
+              {onSyncVaultNow && (
+                <button
+                  type="button"
+                  data-testid="vault-sync-btn"
+                  disabled={vaultStatus.syncing}
+                  onClick={() => void onSyncVaultNow()}
+                  className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${vaultStatus.syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {vaultStatus.syncing ? 'Syncing...' : 'Sync Vault Now'}
+                </button>
+              )}
+
+              {onExportVaultJson && (
+                <button
+                  type="button"
+                  data-testid="vault-export-btn"
+                  onClick={() => void onExportVaultJson()}
+                  className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                  Export JSON
+                </button>
+              )}
+
+              {onImportVaultJson && (
+                <label className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer">
+                  <Upload className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+                  Import JSON
+                  <input
+                    data-testid="vault-import-input"
+                    type="file"
+                    accept="application/json,.json"
+                    onChange={(e) => void handleVaultFileImport(e)}
+                    className="sr-only"
+                  />
+                </label>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+            <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
+              <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] uppercase">Browser Mirror (IDB)</div>
+              <div className="inline-flex items-center gap-1.5 text-[#2A8556] dark:text-[#5DBE8A] font-semibold">
+                <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+                {vaultStatus.localSaved ? 'ACTIVE · MIRRORED' : 'INITIALIZING'}
+              </div>
+            </div>
+            <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
+              <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] uppercase">Firestore Cloud Vault</div>
+              <div className={vaultStatus.cloudSaved ? 'text-[#2A8556] dark:text-[#5DBE8A] font-semibold' : 'text-amber-600 dark:text-amber-300'}>
+                {vaultStatus.signedIn ? (vaultStatus.cloudSaved ? 'SYNCED' : 'PENDING SYNC') : 'SIGN IN TO SYNC'}
+              </div>
+            </div>
+            <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
+              <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] uppercase">Preserved State</div>
+              <div className="text-[#161B18] dark:text-[#E8ECE9]">
+                {vaultStatus.openPositionsCount} Open · {vaultStatus.dossiersCount} Asset Dossiers
+              </div>
+            </div>
+            <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
+              <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] uppercase">24/7 Autonomous Brain</div>
+              <div className="text-[#161B18] dark:text-[#E8ECE9]">
+                {vaultStatus.autonomousCycles} cycles · {vaultStatus.lastHash ?? '—'}
+              </div>
+            </div>
+          </div>
+
+          {vaultStatus.error && (
+            <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-600 dark:text-rose-300">
+              Vault Sync Warning: {vaultStatus.error}
+            </div>
+          )}
+        </section>
       )}
 
       {/* 0. Telegram Trade, Killzone & Epoch Alerts */}

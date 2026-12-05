@@ -3,7 +3,7 @@ import { type IpdaLookbackMatrix, type IpdaTimeEngineState } from './ipdaEngine.
 
 export interface LiveFeedPayload {
   ok: boolean;
-  source: 'yahoo' | 'binance' | 'tradingview' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'weltrade' | 'deriv' | 'unavailable';
   tvSymbol: string;
   feedTicker: string;
   timeframe: string;

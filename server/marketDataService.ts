@@ -13,9 +13,11 @@ import {
   type Bias,
   type Candle,
   computeMarketSnapshotMetrics,
+  extractWeltradeCode,
   getCorrelatedSmtSymbol,
   getNyKillzoneStatus,
   isDerivSyntheticSymbol,
+  isWeltradeSymbol,
   mapTvSymbolToBinanceTicker,
   mapTvSymbolToYahooTicker,
   type MarketSnapshotMetrics,
@@ -35,7 +37,7 @@ import { getDataRoot, resolveSafeChildPath } from './store.ts';
 
 export interface LiveFeedResult {
   ok: boolean;
-  source: 'yahoo' | 'binance' | 'tradingview' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'weltrade' | 'deriv' | 'unavailable';
   tvSymbol: string;
   feedTicker: string;
   timeframe: string;
@@ -462,8 +464,196 @@ async function fetchFromTradingViewWs(tvSymbol: string, slot: string): Promise<L
   });
 }
 
+export interface WeltradeSymbolInfo {
+  code: string;
+  label: string;
+  tvSymbol: string;
+  description: string;
+  symbolGroup: string;
+  digits: number;
+  accountType: string;
+}
+
+let weltradeCatalogCache: { expiresAt: number; symbols: WeltradeSymbolInfo[] } | null = null;
+
+export async function fetchWeltradeSymbolsCatalog(): Promise<WeltradeSymbolInfo[]> {
+  if (weltradeCatalogCache && weltradeCatalogCache.expiresAt > Date.now()) {
+    return weltradeCatalogCache.symbols;
+  }
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch('https://calc.sharewt.com/api/symbols', {
+      signal: ctrl.signal,
+      headers: { 'User-Agent': 'JARVIS-Mark57/1.0' },
+    });
+    if (!resp.ok) return weltradeCatalogCache?.symbols ?? [];
+    const json = (await resp.json()) as {
+      data?: {
+        accountTypeList?: Record<
+          string,
+          {
+            symbols?: Record<
+              string,
+              {
+                code?: string;
+                description?: string;
+                symbolGroup?: string;
+                digits?: number;
+              }
+            >;
+          }
+        >;
+      };
+    };
+
+    const atl = json?.data?.accountTypeList ?? {};
+    const orderedBuckets = ['syntx', 'pro', 'RAW_SPREAD', 'premium', 'micro', 'Cent'];
+    const byCode = new Map<string, WeltradeSymbolInfo>();
+
+    for (const bucket of orderedBuckets) {
+      const symDict = atl[bucket]?.symbols;
+      if (!symDict || typeof symDict !== 'object') continue;
+      for (const [labelKey, meta] of Object.entries(symDict)) {
+        const code = String(meta?.code ?? labelKey).trim();
+        if (!code || byCode.has(code)) continue;
+        byCode.set(code, {
+          code,
+          label: labelKey.trim() || code,
+          tvSymbol: `WELTRADE:${code}`,
+          description: String(meta?.description ?? ''),
+          symbolGroup: String(meta?.symbolGroup ?? (bucket === 'syntx' ? 'Synthetics' : 'Markets')),
+          digits: Number.isFinite(meta?.digits) ? Number(meta.digits) : 2,
+          accountType: bucket,
+        });
+      }
+    }
+
+    const list = Array.from(byCode.values()).sort((a, b) => {
+      if (a.accountType === 'syntx' && b.accountType !== 'syntx') return -1;
+      if (a.accountType !== 'syntx' && b.accountType === 'syntx') return 1;
+      return a.label.localeCompare(b.label);
+    });
+
+    if (list.length > 0) {
+      weltradeCatalogCache = { expiresAt: Date.now() + 3_600_000, symbols: list };
+    }
+    return list;
+  } catch {
+    return weltradeCatalogCache?.symbols ?? [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mapSlotToWeltradeResolution(slot: string): string {
+  switch (slot.toUpperCase()) {
+    case 'MONTHLY':
+    case 'M':
+    case '1M_MO':
+      return '1M';
+    case 'WEEKLY':
+    case 'W':
+      return '1W';
+    case 'DAILY':
+    case 'D':
+      return '1D';
+    case '4H':
+    case '240':
+      return '240';
+    case '1H':
+    case '60':
+      return '60';
+    case '15M':
+    case '15':
+      return '15';
+    case '5M':
+    case '5':
+      return '5';
+    case '1M':
+    case '1':
+    default:
+      return '1';
+  }
+}
+
+async function resolveCanonicalWeltradeSymbol(rawCode: string): Promise<{ code: string; digits?: number }> {
+  const cleaned = extractWeltradeCode(rawCode);
+  const catalog = await fetchWeltradeSymbolsCatalog().catch(() => []);
+  const lower = cleaned.toLowerCase();
+  const matched =
+    catalog.find((s) => s.code.toLowerCase() === lower || s.label.toLowerCase() === lower) ??
+    catalog.find((s) => s.code.replace(/[^a-z0-9]/gi, '').toLowerCase() === lower.replace(/[^a-z0-9]/gi, ''));
+  return matched ? { code: matched.code, digits: matched.digits } : { code: cleaned };
+}
+
+async function fetchFromWeltradeCharts(
+  rawCode: string,
+  tvSymbol: string,
+  slot: string,
+  limit = 80,
+): Promise<LiveFeedResult | null> {
+  const { code, digits } = await resolveCanonicalWeltradeSymbol(rawCode);
+  const resolution = mapSlotToWeltradeResolution(slot);
+  const toSec = Math.floor(Date.now() / 1000) + 120;
+  const url = `https://weltradecharts.com/v1/charts/history?symbol=${encodeURIComponent(code)}&to=${toSec}&resolution=${encodeURIComponent(resolution)}&limit=${Math.max(10, Math.min(1200, limit))}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch(url, {
+      signal: ctrl.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0',
+        Referer: 'https://weltradecharts.com/',
+      },
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as {
+      status?: string;
+      data?: Array<{ t: number; o: number; h: number; l: number; c: number; v?: number }>;
+    };
+    if (json.status !== 'success' || !Array.isArray(json.data) || json.data.length < 5) {
+      return null;
+    }
+
+    const candles: Candle[] = json.data
+      .map((bar) => {
+        const epochMs = Number(bar.t) * 1000;
+        return {
+          timestamp: formatNyTimestamp(epochMs, slot),
+          epochMs,
+          open: Number(bar.o),
+          high: Number(bar.h),
+          low: Number(bar.l),
+          close: Number(bar.c),
+          volume: Number(bar.v ?? 0),
+        };
+      })
+      .filter(
+        (c) =>
+          Number.isFinite(c.open) &&
+          Number.isFinite(c.high) &&
+          Number.isFinite(c.low) &&
+          Number.isFinite(c.close),
+      )
+      .sort((a, b) => (a.epochMs ?? 0) - (b.epochMs ?? 0));
+
+    if (candles.length < 5) return null;
+    const finalized = finalizeFeedResult('weltrade', `WELTRADE:${code}`, code, slot, candles);
+    if (typeof digits === 'number' && Number.isFinite(digits)) {
+      finalized.precision = digits;
+    }
+    return finalized;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function finalizeFeedResult(
-  source: 'yahoo' | 'binance' | 'tradingview',
+  source: 'yahoo' | 'binance' | 'tradingview' | 'weltrade' | 'deriv',
   tvSymbol: string,
   feedTicker: string,
   timeframe: string,
@@ -527,6 +717,15 @@ export async function fetchLiveOhlcvCandles(
     return cached.value;
   }
 
+  // Weltrade Charts SyntX & CFD live OHLCV endpoint
+  if (isWeltradeSymbol(tvSymbol)) {
+    const wtRes = await fetchFromWeltradeCharts(extractWeltradeCode(tvSymbol), tvSymbol, timeframeSlot, 80);
+    if (wtRes) {
+      CACHE.set(cacheKey, { expiresAt: Date.now() + 12_000, value: wtRes });
+      return wtRes;
+    }
+  }
+
   // Deriv synthetic indices (Volatility 75, V75 1s, V100, etc.) stream directly from TradingView's Deriv feed
   if (isDerivSyntheticSymbol(tvSymbol)) {
     const tvRes = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);
@@ -573,7 +772,7 @@ export async function fetchLiveOhlcvCandles(
     latestSweep: null,
     latestFvg: null,
     ictDossier: null,
-    error: `Live feed unavailable for ${tvSymbol} (${yahooTicker}) on ${timeframeSlot}. Paste a TradingView screenshot or attach an image directly.`,
+    error: `Live feed unavailable for ${tvSymbol} (${yahooTicker}) on ${timeframeSlot}. Paste a chart screenshot or attach an image directly.`,
   };
 }
 
@@ -585,7 +784,7 @@ export async function fetchLiveMtfPairSnapshot(
   const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
   const corrSymbol = normalizeTradingViewSymbol(rawCorrelated ?? getCorrelatedSmtSymbol(tvSymbol));
   const ny = getNyKillzoneStatus();
-  const isSynthetic = isDerivSyntheticSymbol(tvSymbol);
+  const isSynthetic = isDerivSyntheticSymbol(tvSymbol) || isWeltradeSymbol(tvSymbol);
   const ipdaTime = getIpdaTimeEngineState(new Date(), isSynthetic);
 
   const [primary, correlated, dailyRef] = await Promise.all([
@@ -631,7 +830,7 @@ export async function fetchFull8TfTelemetrySnapshot(
   const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
   const corrSymbol = normalizeTradingViewSymbol(rawCorrelated ?? getCorrelatedSmtSymbol(tvSymbol));
   const ny = getNyKillzoneStatus();
-  const isSynthetic = isDerivSyntheticSymbol(tvSymbol);
+  const isSynthetic = isDerivSyntheticSymbol(tvSymbol) || isWeltradeSymbol(tvSymbol);
   const ipdaTime = getIpdaTimeEngineState(new Date(), isSynthetic);
 
   const primaryFeeds = await Promise.all(
@@ -994,7 +1193,7 @@ export async function fetchExtendedHistoricalCandles(
   ok: boolean;
   symbol: string;
   timeframe: string;
-  source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'weltrade' | 'unavailable';
   precision: number;
   candles: Candle[];
   cached: boolean;
@@ -1011,7 +1210,7 @@ export async function fetchExtendedHistoricalCandles(
     try {
       const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
         savedAtMs: number;
-        source: 'yahoo' | 'binance' | 'tradingview' | 'deriv';
+        source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'weltrade';
         candles: Candle[];
       };
       if (
@@ -1036,10 +1235,20 @@ export async function fetchExtendedHistoricalCandles(
   }
 
   let fetched:
-    | { source: 'yahoo' | 'binance' | 'tradingview' | 'deriv'; candles: Candle[] }
+    | { source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'weltrade'; candles: Candle[] }
     | null = null;
 
-  if (isDerivSyntheticSymbol(tvSymbol)) {
+  if (isWeltradeSymbol(tvSymbol)) {
+    const wtHist = await fetchFromWeltradeCharts(
+      extractWeltradeCode(tvSymbol),
+      tvSymbol,
+      timeframeSlot,
+      Math.min(1200, clampedBars),
+    );
+    if (wtHist?.ok) {
+      fetched = { source: 'weltrade', candles: wtHist.candles };
+    }
+  } else if (isDerivSyntheticSymbol(tvSymbol)) {
     fetched = await fetchExtendedFromDerivWs(tvSymbol, timeframeSlot, clampedBars);
     if (!fetched) {
       const tvLive = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);

@@ -84,7 +84,7 @@ export function readAutonomousHubState(): AutonomousHubState {
   }
 }
 
-function writeAutonomousHubState(state: AutonomousHubState): AutonomousHubState {
+export function writeAutonomousHubState(state: AutonomousHubState): AutonomousHubState {
   fs.writeFileSync(getAutonomousHubPath(), JSON.stringify(state, null, 2), 'utf8');
   return state;
 }
@@ -381,21 +381,27 @@ let cycleCounter = 0;
 
 export function startAutonomousBrainLoop(): void {
   if (autonomousTimer) return;
-  autonomousTimer = setInterval(() => {
+  const runTick = () => {
     const hub = readAutonomousHubState();
     if (!hub.continuousLoopEnabled) return;
     cycleCounter += 1;
     void runAutonomousCycleNow()
       .then(async () => {
-        // Run periodic OOS training epoch every 12 cycles (~3 hours) or on first startup if never trained
+        // Run periodic OOS training epoch every 15 cycles (~30 min) or on first startup if never trained
         const latestHub = readAutonomousHubState();
-        if (latestHub.epochHistory.length === 0 || cycleCounter % 12 === 0) {
+        if (latestHub.epochHistory.length === 0 || cycleCounter % 15 === 0) {
           await runAutonomousTrainingEpochNow().catch(() => null);
         }
       })
       .catch(() => {
         // Keep background loop resilient
       });
-  }, 900_000);
+  };
+
+  // Warm initial autonomous scan shortly after server start (45s) without blocking startup
+  const warmup = setTimeout(runTick, 45_000);
+  warmup.unref();
+
+  autonomousTimer = setInterval(runTick, 120_000);
   autonomousTimer.unref();
 }

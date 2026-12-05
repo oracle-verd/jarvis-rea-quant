@@ -1,6 +1,7 @@
-import { Lock, Mic, Moon, PhoneOff, ShieldAlert, ShieldCheck, Sun } from 'lucide-react';
-import { JarvisMode, NavSection, ThemeMode } from './types';
+import { Cloud, CloudOff, Lock, Mic, Moon, PhoneOff, RefreshCw, ShieldAlert, ShieldCheck, Sun } from 'lucide-react';
+import { JarvisMode, NavSection, ThemeMode, VaultSyncStatus } from './types';
 import { VoiceStatus } from '../hooks/useJarvisVoice';
+import { OfflineIndicator, PWAInstallButton } from './PwaStatusControls';
 
 interface TopBarProps {
   activeSection: NavSection;
@@ -16,6 +17,9 @@ interface TopBarProps {
   togglingSandbox: boolean;
   voiceStatus: VoiceStatus;
   onToggleVoice: () => void;
+  vaultStatus?: VaultSyncStatus;
+  onVaultAction?: () => void;
+  onReconnectResync?: () => void;
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
@@ -26,7 +30,7 @@ const SECTION_LABELS: Record<NavSection, string> = {
   journal: 'Continuous Learning Journal',
   core: 'Mark-LVII Core Command',
   rea: 'RE-Lab Forensic Workbench',
-  automation: 'Memory, Workers & Telegram Alerts',
+  automation: 'Memory, Vault, Workers & Alerts',
 };
 
 export function TopBar({
@@ -43,6 +47,9 @@ export function TopBar({
   togglingSandbox,
   voiceStatus,
   onToggleVoice,
+  vaultStatus,
+  onVaultAction,
+  onReconnectResync,
 }: TopBarProps) {
   const voiceActive = voiceStatus === 'live' || voiceStatus === 'connecting';
 
@@ -64,7 +71,33 @@ export function TopBar({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5 max-w-full">
+      <div className="flex flex-wrap items-center gap-2 max-w-full">
+        <OfflineIndicator onOnlineReconnect={onReconnectResync} />
+        <PWAInstallButton />
+
+        {vaultStatus && onVaultAction && (
+          <button
+            type="button"
+            data-testid="topbar-vault-btn"
+            onClick={onVaultAction}
+            title={
+              vaultStatus.signedIn
+                ? `Cloud Vault connected (${vaultStatus.userEmail ?? vaultStatus.userDisplayName ?? 'Google'}) · Click to manage`
+                : 'Connect Google Cloud Vault so running trades & assets survive redeployments'
+            }
+            className="ac-glass-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-mono cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {vaultStatus.syncing ? (
+              <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+            ) : vaultStatus.signedIn ? (
+              <Cloud className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+            ) : (
+              <CloudOff className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" />
+            )}
+            <span>{vaultStatus.signedIn ? 'Cloud Vault' : 'Connect Vault'}</span>
+          </button>
+        )}
+
         {/* AlphaChaser Light | Dark Preview Toggle */}
         <div
           role="group"

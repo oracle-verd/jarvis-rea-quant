@@ -201,4 +201,13 @@ test('Deterministic ICT detectors identify CISD, OBs, IFVGs, Breakers/Unicorns, 
   assert.ok(dossier.summaryLine.includes('Micro='));
 });
 
+test('Weltrade SyntX helpers preserve case-sensitive codes and derive inverse SMT pairs', () => {
+  assert.equal(normalizeTradingViewSymbol('PainX 400'), 'WELTRADE:PainX-400');
+  assert.equal(normalizeTradingViewSymbol('WELTRADE:painx-400'), 'WELTRADE:PainX-400');
+  assert.equal(normalizeTradingViewSymbol('fx vol 40'), 'WELTRADE:FX-Vol-40');
+  assert.equal(getCorrelatedSmtSymbol('WELTRADE:PainX-400'), 'WELTRADE:GainX-400');
+  assert.equal(getCorrelatedSmtSymbol('WELTRADE:FX-Vol-40'), 'WELTRADE:SFX-Vol-40');
+});
+
+
 

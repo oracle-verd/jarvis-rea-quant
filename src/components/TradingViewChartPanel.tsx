@@ -1,6 +1,7 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
+  ChevronDown,
   ClipboardPaste,
   Columns2,
   ExternalLink,
@@ -9,15 +10,20 @@ import {
   Loader2,
   Radio,
   RefreshCw,
+  Search,
 } from 'lucide-react';
 import { VoiceStatus } from '../hooks/useJarvisVoice';
 import {
   buildTradingViewEmbedUrl,
+  buildWeltradeEmbedUrl,
+  extractWeltradeCode,
   getCorrelatedSmtSymbol,
+  isWeltradeSymbol,
   normalizeTradingViewSymbol,
   TV_SYMBOL_PRESETS,
   TV_TIMEFRAMES,
   TvTimeframeOption,
+  WELTRADE_SYMBOL_PRESETS,
 } from '../lib/ictDexter';
 import { LiveMtfPairResponse, renderLiveFeedChartImage } from '../lib/liveChartRenderer';
 import { ThemeMode } from './types';
@@ -29,6 +35,16 @@ export interface CapturedChartFrame {
   previewUrl: string;
   capturedAtNy?: string;
   source?: 'live_feed' | 'screen_capture' | 'clipboard' | 'upload';
+}
+
+interface WeltradeCatalogItem {
+  code: string;
+  label: string;
+  tvSymbol: string;
+  description: string;
+  symbolGroup: string;
+  digits: number;
+  accountType: string;
 }
 
 interface TradingViewChartPanelProps {
@@ -98,11 +114,21 @@ export function TradingViewChartPanel({
   voiceStatus,
   onSendLiveVisionFrame,
 }: TradingViewChartPanelProps) {
+  const [chartSource, setChartSource] = useState<'tradingview' | 'weltrade'>(() =>
+    isWeltradeSymbol(symbol) ? 'weltrade' : 'tradingview',
+  );
   const [tickerInput, setTickerInput] = useState(symbol);
   const [smtInput, setSmtInput] = useState(correlatedSymbol);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [primaryChartLoading, setPrimaryChartLoading] = useState(true);
+  const [weltradeLoaded, setWeltradeLoaded] = useState(false);
   const [smtChartLoading, setSmtChartLoading] = useState(false);
+
+  // Weltrade catalog dropdown state
+  const [weltradeCatalog, setWeltradeCatalog] = useState<WeltradeCatalogItem[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
 
   // Feed-based vision state (works inside any iframe, zero permissions-policy restrictions)
   const [feedCapturing, setFeedCapturing] = useState(false);
@@ -115,17 +141,46 @@ export function TradingViewChartPanel({
   const [visionWarning, setVisionWarning] = useState<string | null>(null);
 
   const chartAreaRef = useRef<HTMLDivElement | null>(null);
+  const primaryIframeRef = useRef<HTMLIFrameElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const activeSnap = externalSnapshot ?? lastSnapshot;
+  const normalizedSymbol = useMemo(() => normalizeTradingViewSymbol(symbol), [symbol]);
+  const isWeltradeActive = chartSource === 'weltrade' || isWeltradeSymbol(normalizedSymbol);
 
   useEffect(() => {
     setTickerInput(symbol);
+    if (isWeltradeSymbol(symbol)) {
+      setChartSource('weltrade');
+    }
   }, [symbol]);
 
   useEffect(() => {
     setSmtInput(correlatedSymbol);
   }, [correlatedSymbol]);
+
+  const loadWeltradeCatalog = useCallback(async () => {
+    if (weltradeCatalog.length > 0 || catalogLoading) return;
+    setCatalogLoading(true);
+    try {
+      const resp = await fetch('/api/ict/weltrade/symbols');
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (Array.isArray(data.symbols)) {
+        setWeltradeCatalog(data.symbols as WeltradeCatalogItem[]);
+      }
+    } catch {
+      // Fall back to curated presets if network fails
+    } finally {
+      setCatalogLoading(false);
+    }
+  }, [catalogLoading, weltradeCatalog.length]);
+
+  useEffect(() => {
+    if (isWeltradeActive && weltradeCatalog.length === 0) {
+      void loadWeltradeCatalog();
+    }
+  }, [isWeltradeActive, loadWeltradeCatalog, weltradeCatalog.length]);
 
   const stopScreenVisionStream = useCallback(() => {
     if (streamRef.current) {
@@ -147,6 +202,10 @@ export function TradingViewChartPanel({
   }, [stopScreenVisionStream]);
 
   const primaryEmbedUrl = useMemo(() => {
+    if (isWeltradeActive) {
+      const base = buildWeltradeEmbedUrl({ lang: 'en' });
+      return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
+    }
     const base = buildTradingViewEmbedUrl({
       symbol,
       interval: activeTf.tvInterval,
@@ -155,9 +214,13 @@ export function TradingViewChartPanel({
       hideSideToolbar: false,
     });
     return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
-  }, [symbol, activeTf.tvInterval, themeMode, reloadNonce]);
+  }, [isWeltradeActive, symbol, activeTf.tvInterval, themeMode, reloadNonce]);
 
   const smtEmbedUrl = useMemo(() => {
+    if (isWeltradeSymbol(correlatedSymbol)) {
+      const base = buildWeltradeEmbedUrl({ lang: 'en' });
+      return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
+    }
     const base = buildTradingViewEmbedUrl({
       symbol: correlatedSymbol,
       interval: activeTf.tvInterval,
@@ -170,7 +233,21 @@ export function TradingViewChartPanel({
 
   useEffect(() => {
     setPrimaryChartLoading(true);
+    setWeltradeLoaded(false);
   }, [primaryEmbedUrl]);
+
+  // Sync theme to embedded Weltrade chart iframe only after the Weltrade document finishes loading
+  useEffect(() => {
+    if (!isWeltradeActive || !weltradeLoaded) return;
+    try {
+      primaryIframeRef.current?.contentWindow?.postMessage(
+        { theme: themeMode === 'light' ? 'light' : 'dark' },
+        'https://weltradecharts.com',
+      );
+    } catch {
+      // Cross-origin frame might still be initializing
+    }
+  }, [isWeltradeActive, weltradeLoaded, themeMode]);
 
   useEffect(() => {
     if (showSmtChart) {
@@ -179,6 +256,32 @@ export function TradingViewChartPanel({
       setSmtChartLoading(false);
     }
   }, [smtEmbedUrl, showSmtChart]);
+
+  const filteredWeltradeCatalog = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    const list =
+      weltradeCatalog.length > 0
+        ? weltradeCatalog
+        : WELTRADE_SYMBOL_PRESETS.map((p) => ({
+            code: extractWeltradeCode(p.symbol),
+            label: p.label,
+            tvSymbol: p.symbol,
+            description: 'Weltrade SyntX Instrument',
+            symbolGroup: 'Synthetics',
+            digits: 2,
+            accountType: 'syntx',
+          }));
+    if (!q) return list.slice(0, 60);
+    return list
+      .filter(
+        (item) =>
+          item.code.toLowerCase().includes(q) ||
+          item.label.toLowerCase().includes(q) ||
+          item.description.toLowerCase().includes(q) ||
+          item.symbolGroup.toLowerCase().includes(q),
+      )
+      .slice(0, 60);
+  }, [catalogSearch, weltradeCatalog]);
 
   const captureViaLiveFeed = useCallback(
     async (targetTfSlot: string, announceToVoice = false) => {
@@ -198,7 +301,7 @@ export function TradingViewChartPanel({
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
           setVisionWarning(
             snap.primary?.error ??
-              `Live candle feed unavailable for ${symbol} (${targetTfSlot}). Paste a TradingView snapshot (Ctrl+V) or attach an image.`,
+              `Live candle feed unavailable for ${symbol} (${targetTfSlot}). Paste a chart snapshot (Ctrl+V) or attach an image.`,
           );
           return false;
         }
@@ -382,7 +485,7 @@ export function TradingViewChartPanel({
     }
   }
 
-  // Global Ctrl+V / paste handler for TradingView snapshots (Alt+S -> Copy Image)
+  // Global Ctrl+V / paste handler for chart snapshots
   useEffect(() => {
     function handleWindowPaste(ev: ClipboardEvent) {
       const items = ev.clipboardData?.items;
@@ -408,7 +511,7 @@ export function TradingViewChartPanel({
             });
             if (voiceStatus === 'live' && onSendLiveVisionFrame) {
               onSendLiveVisionFrame(dataBase64, mimeType, {
-                contextNote: `[Pasted TradingView Snapshot | Primary=${symbol} | Timeframe=${activeTf.slotName} | NY=${nyTime}]`,
+                contextNote: `[Pasted Chart Snapshot | Primary=${symbol} | Timeframe=${activeTf.slotName} | NY=${nyTime}]`,
                 announce: false,
               });
             }
@@ -427,7 +530,7 @@ export function TradingViewChartPanel({
   async function handleClipboardButtonPaste() {
     setVisionWarning(null);
     if (!navigator.clipboard?.read) {
-      setVisionStatusNote('Press Ctrl+V / Cmd+V directly after copying a TradingView snapshot.');
+      setVisionStatusNote('Press Ctrl+V / Cmd+V directly after copying a chart snapshot.');
       return;
     }
     try {
@@ -457,21 +560,50 @@ export function TradingViewChartPanel({
       }
       setVisionWarning('Clipboard does not contain an image yet.');
     } catch {
-      setVisionStatusNote('Press Ctrl+V / Cmd+V after copying a TradingView snapshot (Alt+S -> Copy Image).');
+      setVisionStatusNote('Press Ctrl+V / Cmd+V after copying a chart snapshot (Alt+S -> Copy Image).');
     }
   }
 
   function handleApplySymbol(e: FormEvent) {
     e.preventDefault();
-    const norm = normalizeTradingViewSymbol(tickerInput);
+    const raw = tickerInput.trim();
+    const prefixed = isWeltradeActive && !raw.includes(':') && !isWeltradeSymbol(raw)
+      ? `WELTRADE:${raw}`
+      : raw;
+    const norm = normalizeTradingViewSymbol(prefixed);
+    if (isWeltradeSymbol(norm)) {
+      setChartSource('weltrade');
+    }
     onSymbolChange(norm);
     onCorrelatedSymbolChange(getCorrelatedSmtSymbol(norm));
   }
 
   function handleSelectPreset(nextSym: string) {
     const norm = normalizeTradingViewSymbol(nextSym);
+    if (isWeltradeSymbol(norm)) {
+      setChartSource('weltrade');
+    } else {
+      setChartSource('tradingview');
+    }
     onSymbolChange(norm);
     onCorrelatedSymbolChange(getCorrelatedSmtSymbol(norm));
+  }
+
+  function handleSwitchChartSource(nextSource: 'tradingview' | 'weltrade') {
+    setChartSource(nextSource);
+    setCatalogOpen(false);
+    if (nextSource === 'weltrade') {
+      void loadWeltradeCatalog();
+      if (!isWeltradeSymbol(normalizedSymbol)) {
+        const defaultWt = 'WELTRADE:PainX-400';
+        onSymbolChange(defaultWt);
+        onCorrelatedSymbolChange(getCorrelatedSmtSymbol(defaultWt));
+      }
+    } else if (isWeltradeSymbol(normalizedSymbol)) {
+      const defaultTv = 'CAPITALCOM:US100';
+      onSymbolChange(defaultTv);
+      onCorrelatedSymbolChange(getCorrelatedSmtSymbol(defaultTv));
+    }
   }
 
   function handleTimeframeClick(tf: TvTimeframeOption) {
@@ -503,25 +635,55 @@ export function TradingViewChartPanel({
     }
   }
 
+  const activePresets = isWeltradeActive ? WELTRADE_SYMBOL_PRESETS : TV_SYMBOL_PRESETS;
+
   return (
     <section className="ac-surface rounded-2xl overflow-hidden">
-      {/* Top Toolbar: TradingView Ticker + Quick Presets + SMT Toggle */}
+      {/* Top Toolbar: Organized Chart Source Switcher + Ticker Input + Presets */}
       <div className="px-4 py-3 border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wider text-[#2A8556] dark:text-[#5DBE8A] font-mono">
-            TradingView Live Desk
-          </span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Chart Source Segmented Toggle */}
+          <div
+            role="group"
+            aria-label="Chart Terminal Source"
+            className="ac-segmented inline-flex items-center gap-0.5"
+          >
+            <button
+              type="button"
+              data-testid="source-tradingview-btn"
+              onClick={() => handleSwitchChartSource('tradingview')}
+              className={`ac-segmented-item px-2.5 py-1 text-[11px] font-mono font-semibold cursor-pointer ${
+                !isWeltradeActive
+                  ? 'ac-segmented-item-active'
+                  : 'text-[#646D67] dark:text-[#8E9892] hover:text-[#161B18] dark:hover:text-[#E8ECE9]'
+              }`}
+            >
+              TradingView
+            </button>
+            <button
+              type="button"
+              data-testid="source-weltrade-btn"
+              onClick={() => handleSwitchChartSource('weltrade')}
+              className={`ac-segmented-item px-2.5 py-1 text-[11px] font-mono font-semibold cursor-pointer ${
+                isWeltradeActive
+                  ? 'ac-segmented-item-active'
+                  : 'text-[#646D67] dark:text-[#8E9892] hover:text-[#161B18] dark:hover:text-[#E8ECE9]'
+              }`}
+            >
+              Weltrade Charts
+            </button>
+          </div>
 
           <form onSubmit={handleApplySymbol} className="flex items-center gap-1.5">
             <label htmlFor="tv-symbol-input" className="sr-only">
-              TradingView Symbol
+              Chart Symbol
             </label>
             <input
               id="tv-symbol-input"
               type="text"
               value={tickerInput}
               onChange={(e) => setTickerInput(e.target.value)}
-              placeholder="V75, CAPITALCOM:US100, FX:EURUSD"
+              placeholder={isWeltradeActive ? 'PainX-400, FX-Vol-40' : 'V75, CAPITALCOM:US100, FX:EURUSD'}
               className="w-44 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             />
             <button
@@ -532,9 +694,74 @@ export function TradingViewChartPanel({
             </button>
           </form>
 
+          {/* Weltrade Full Catalog Dropdown */}
+          {isWeltradeActive && (
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="weltrade-catalog-toggle"
+                onClick={() => {
+                  const next = !catalogOpen;
+                  setCatalogOpen(next);
+                  if (next) void loadWeltradeCatalog();
+                }}
+                className="ac-glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono cursor-pointer"
+              >
+                <span>All Weltrade ({weltradeCatalog.length || 'SyntX'})</span>
+                <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+
+              {catalogOpen && (
+                <div
+                  data-testid="weltrade-catalog-menu"
+                  className="absolute left-0 top-full mt-1.5 z-40 w-80 max-w-[90vw] ac-surface rounded-xl shadow-2xl border border-black/15 dark:border-white/15 p-2.5 space-y-2"
+                >
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#646D67] absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                    <input
+                      type="text"
+                      value={catalogSearch}
+                      onChange={(e) => setCatalogSearch(e.target.value)}
+                      placeholder="Search PainX, GainX, FX-Vol, EURUSD..."
+                      className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg pl-8 pr-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
+                    />
+                  </div>
+                  <div className="max-h-60 overflow-y-auto divide-y divide-black/[0.06] dark:divide-white/[0.06]">
+                    {catalogLoading && (
+                      <div className="p-2 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
+                        Loading live Weltrade assets...
+                      </div>
+                    )}
+                    {filteredWeltradeCatalog.map((item) => (
+                      <button
+                        key={item.code}
+                        type="button"
+                        onClick={() => {
+                          handleSelectPreset(item.tvSymbol);
+                          setCatalogOpen(false);
+                        }}
+                        className="w-full text-left px-2 py-1.5 hover:bg-black/5 dark:hover:bg-white/5 rounded-lg flex items-center justify-between gap-2 text-xs font-mono cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[#161B18] dark:text-[#E8ECE9] font-semibold truncate">{item.code}</div>
+                          <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] truncate">
+                            {item.description}
+                          </div>
+                        </div>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-[#2A8556] dark:text-[#5DBE8A] shrink-0">
+                          {item.symbolGroup}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-1">
-            {TV_SYMBOL_PRESETS.map((preset) => {
-              const active = normalizeTradingViewSymbol(symbol) === preset.symbol;
+            {activePresets.map((preset) => {
+              const active = normalizedSymbol === preset.symbol;
               return (
                 <button
                   key={preset.symbol}
@@ -569,7 +796,7 @@ export function TradingViewChartPanel({
 
           <button
             type="button"
-            aria-label="Reload TradingView chart"
+            aria-label="Reload live chart"
             onClick={handleReloadChart}
             className="ac-glass-btn p-1.5 rounded-lg cursor-pointer"
           >
@@ -580,14 +807,16 @@ export function TradingViewChartPanel({
           </button>
 
           <a
-            href={`https://www.tradingview.com/chart/?symbol=${encodeURIComponent(
-              normalizeTradingViewSymbol(symbol),
-            )}`}
+            href={
+              isWeltradeActive
+                ? 'https://www.weltrade.com/tools/charts/'
+                : `https://www.tradingview.com/chart/?symbol=${encodeURIComponent(normalizedSymbol)}`
+            }
             target="_blank"
             rel="noopener noreferrer"
             className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-mono"
           >
-            TV Full
+            {isWeltradeActive ? 'Weltrade Full' : 'TV Full'}
             <ExternalLink className="w-3 h-3" aria-hidden="true" />
           </a>
         </div>
@@ -710,11 +939,28 @@ export function TradingViewChartPanel({
         </div>
       </div>
 
+      {/* Weltrade active banner clarifying live OHLC sync */}
+      {isWeltradeActive && (
+        <div
+          data-testid="weltrade-sync-banner"
+          className="px-4 py-1.5 bg-emerald-500/10 border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A]"
+        >
+          <span>
+            WELTRADE CHARTS ACTIVE · Live SyntX/CFD feed synced for{' '}
+            <strong className="text-[#161B18] dark:text-[#E8ECE9]">{extractWeltradeCode(normalizedSymbol)}</strong> (
+            {activeTf.slotName}) — full ICT 2022 + DexterLab + 10-Section + 9.5 IPDA analysis enabled.
+          </span>
+          <span className="text-[#646D67] dark:text-[#8E9892]">
+            Select ticker inside chart toolbar or use presets above.
+          </span>
+        </div>
+      )}
+
       {/* SMT Correlated Asset Input Bar when split view is active */}
       {showSmtChart && (
         <div className="px-4 py-2 bg-[#F7F8F7] dark:bg-[#0B100E] border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
           <span className="text-amber-700 dark:text-amber-300">
-            DexterLab SMT Pair: {normalizeTradingViewSymbol(symbol)} vs{' '}
+            DexterLab SMT Pair: {normalizedSymbol} vs{' '}
             {normalizeTradingViewSymbol(correlatedSymbol)} ({activeTf.slotName})
           </span>
           <form onSubmit={handleApplySmtSymbol} className="flex items-center gap-1.5">
@@ -740,7 +986,7 @@ export function TradingViewChartPanel({
 
       <video ref={videoRef} muted playsInline className="hidden" aria-hidden="true" />
 
-      {/* Embedded TradingView Charts */}
+      {/* Embedded Chart Terminal (TradingView or Weltrade Charts) */}
       <div
         ref={chartAreaRef}
         data-testid="tradingview-chart-container"
@@ -753,17 +999,30 @@ export function TradingViewChartPanel({
               className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg ac-surface text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
-              Loading {normalizeTradingViewSymbol(symbol)} ({activeTf.slotName}) chart...
+              Loading {normalizedSymbol} ({activeTf.slotName}) chart...
             </div>
           )}
           <iframe
-            title={`TradingView Chart — ${normalizeTradingViewSymbol(symbol)} (${activeTf.slotName})`}
-            data-testid="tradingview-primary-iframe"
+            key={isWeltradeActive ? 'weltrade-frame' : 'tradingview-frame'}
+            ref={primaryIframeRef}
+            title={`${isWeltradeActive ? 'Weltrade' : 'TradingView'} Chart — ${normalizedSymbol} (${activeTf.slotName})`}
+            data-testid={isWeltradeActive ? 'weltrade-primary-iframe' : 'tradingview-primary-iframe'}
             src={primaryEmbedUrl}
             onLoad={() => {
               setPrimaryChartLoading(false);
+              if (isWeltradeActive) {
+                setWeltradeLoaded(true);
+                try {
+                  primaryIframeRef.current?.contentWindow?.postMessage(
+                    { theme: themeMode === 'light' ? 'light' : 'dark' },
+                    'https://weltradecharts.com',
+                  );
+                } catch {
+                  // Ignore cross-origin setup timing
+                }
+              }
               onChartIframeLoaded?.({
-                symbol: normalizeTradingViewSymbol(symbol),
+                symbol: normalizedSymbol,
                 tvInterval: activeTf.tvInterval,
                 slotName: activeTf.slotName,
                 embedUrl: primaryEmbedUrl,
@@ -783,7 +1042,7 @@ export function TradingViewChartPanel({
               </div>
             )}
             <iframe
-              title={`TradingView SMT Chart — ${normalizeTradingViewSymbol(correlatedSymbol)} (${activeTf.slotName})`}
+              title={`SMT Chart — ${normalizeTradingViewSymbol(correlatedSymbol)} (${activeTf.slotName})`}
               data-testid="tradingview-smt-iframe"
               src={smtEmbedUrl}
               onLoad={() => setSmtChartLoading(false)}

@@ -298,4 +298,20 @@ export interface JournalPayload {
   stats: JournalStats;
 }
 
+export interface VaultSyncStatus {
+  userEmail: string | null;
+  userDisplayName: string | null;
+  signedIn: boolean;
+  syncing: boolean;
+  localSaved: boolean;
+  cloudSaved: boolean;
+  lastSyncedUtc: string | null;
+  lastHash: string | null;
+  autonomousCycles: number;
+  lastAutonomousCycleUtc: string | null;
+  openPositionsCount: number;
+  dossiersCount: number;
+  error: string | null;
+}
+
 export type EvidenceReportItem = EvidenceLedgerReport;

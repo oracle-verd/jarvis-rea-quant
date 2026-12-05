@@ -1,0 +1,129 @@
+{
+  "entities": {
+    "UserVaultProfile": {
+      "title": "UserVaultProfile",
+      "description": "Private operator root document tracking cloud vault sync metadata and active workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the vault owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayLabel": {
+          "type": "string",
+          "description": "Non-PII operator workspace label.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "activeWorkspaceId": {
+          "type": "string",
+          "description": "Currently selected trading workspace ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "vaultStatus": {
+          "type": "string",
+          "enum": ["ACTIVE", "PAUSED"],
+          "description": "Sync status flag for the operator vault."
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "description": "Vault schema version integer."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when vault was initialized."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest vault sync."
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayLabel",
+        "activeWorkspaceId",
+        "vaultStatus",
+        "schemaVersion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultShard": {
+      "title": "VaultShard",
+      "description": "Native Map/List persistent shard storing workspaces, running paper positions, IPDA dossiers, rule weights, backtest epochs, routines, and memory.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this shard.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "shardType": {
+          "type": "string",
+          "enum": ["WORKSPACES", "DOSSIERS", "HUB_AND_MEMORY"],
+          "description": "Partition key identifying what persistent domain data this shard carries."
+        },
+        "payloadVersion": {
+          "type": "integer",
+          "description": "Monotonic client revision counter for conflict resolution."
+        },
+        "snapshotIso": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 40,
+          "description": "ISO-8601 UTC timestamp when the server produced this snapshot."
+        },
+        "contentHash": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic digest preventing redundant Firestore writes."
+        },
+        "dataMap": {
+          "type": "object",
+          "description": "Structured native Firestore map preserving workspaces, open positions, closed trades, IPDA dossiers, rule weights, routines, and memory."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when shard was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when shard was last updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "shardType",
+        "payloadVersion",
+        "snapshotIso",
+        "contentHash",
+        "dataMap",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserVaultProfile" },
+      "description": "Owner-isolated root document linking a signed-in user to their persistent JARVIS trading vault."
+    },
+    "/users/{userId}/vaultShards/{shardId}": {
+      "schema": { "$ref": "#/entities/VaultShard" },
+      "description": "Partitioned durable vault shards holding running paper trades, workspaces, IPDA dossiers, learned weights, routines, and long-term memory."
+    }
+  }
+}

@@ -537,7 +537,7 @@ export interface TvSymbolPreset {
   symbol: string;
   label: string;
   correlatedSmt: string;
-  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO' | 'DERIV_SYNTHETIC';
+  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO' | 'DERIV_SYNTHETIC' | 'WELTRADE_SYNTHETIC';
 }
 
 export const TV_SYMBOL_PRESETS: TvSymbolPreset[] = [
@@ -552,12 +552,136 @@ export const TV_SYMBOL_PRESETS: TvSymbolPreset[] = [
   { symbol: 'CAPITALCOM:DXY', label: 'DXY', correlatedSmt: 'FX:EURUSD', assetClass: 'FX' },
 ];
 
+export const WELTRADE_SYMBOL_PRESETS: TvSymbolPreset[] = [
+  { symbol: 'WELTRADE:PainX-400', label: 'PainX 400', correlatedSmt: 'WELTRADE:GainX-400', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:GainX-400', label: 'GainX 400', correlatedSmt: 'WELTRADE:PainX-400', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:PainX-600', label: 'PainX 600', correlatedSmt: 'WELTRADE:GainX-600', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:GainX-600', label: 'GainX 600', correlatedSmt: 'WELTRADE:PainX-600', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:FX-Vol-40', label: 'FX Vol 40', correlatedSmt: 'WELTRADE:SFX-Vol-40', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:SFX-Vol-40', label: 'SFX Vol 40', correlatedSmt: 'WELTRADE:FX-Vol-40', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:FlipX-1', label: 'FlipX 1', correlatedSmt: 'WELTRADE:FlipX-2', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:BreakX-1200', label: 'BreakX 1200', correlatedSmt: 'WELTRADE:SwitchX-1200', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:PlusX-1', label: 'PlusX 1', correlatedSmt: 'WELTRADE:QuadX', assetClass: 'WELTRADE_SYNTHETIC' },
+  { symbol: 'WELTRADE:TrendX-600', label: 'TrendX 600', correlatedSmt: 'WELTRADE:SwitchX-600', assetClass: 'WELTRADE_SYNTHETIC' },
+];
+
+const WELTRADE_CANONICAL_CODES: Record<string, string> = {
+  PAINX400: 'PainX-400',
+  'PAINX-400': 'PainX-400',
+  PAINX600: 'PainX-600',
+  'PAINX-600': 'PainX-600',
+  PAINX800: 'PainX-800',
+  'PAINX-800': 'PainX-800',
+  PAINX999: 'PainX-999',
+  'PAINX-999': 'PainX-999',
+  PAINX1200: 'PainX-1200',
+  'PAINX-1200': 'PainX-1200',
+  GAINX400: 'GainX-400',
+  'GAINX-400': 'GainX-400',
+  GAINX600: 'GainX-600',
+  'GAINX-600': 'GainX-600',
+  GAINX800: 'GainX-800',
+  'GAINX-800': 'GainX-800',
+  GAINX999: 'GainX-999',
+  'GAINX-999': 'GainX-999',
+  GAINX1200: 'GainX-1200',
+  'GAINX-1200': 'GainX-1200',
+  'MAXPAINX1000': 'MAX-PainX-1000',
+  'MAX-PAINX-1000': 'MAX-PainX-1000',
+  'MAXPAINX2000': 'MAX-PainX-2000',
+  'MAX-PAINX-2000': 'MAX-PainX-2000',
+  'MAXGAINX1000': 'MAX-GainX-1000',
+  'MAX-GAINX-1000': 'MAX-GainX-1000',
+  'MAXGAINX2000': 'MAX-GainX-2000',
+  'MAX-GAINX-2000': 'MAX-GainX-2000',
+  FXVOL20: 'FX-Vol-20',
+  'FX-VOL-20': 'FX-Vol-20',
+  FXVOL40: 'FX-Vol-40',
+  'FX-VOL-40': 'FX-Vol-40',
+  FXVOL60: 'FX-Vol-60',
+  'FX-VOL-60': 'FX-Vol-60',
+  FXVOL80: 'FX-Vol-80',
+  'FX-VOL-80': 'FX-Vol-80',
+  FXVOL99: 'FX-Vol-99',
+  'FX-VOL-99': 'FX-Vol-99',
+  SFXVOL20: 'SFX-Vol-20',
+  'SFX-VOL-20': 'SFX-Vol-20',
+  SFXVOL40: 'SFX-Vol-40',
+  'SFX-VOL-40': 'SFX-Vol-40',
+  SFXVOL60: 'SFX-Vol-60',
+  'SFX-VOL-60': 'SFX-Vol-60',
+  SFXVOL80: 'SFX-Vol-80',
+  'SFX-VOL-80': 'SFX-Vol-80',
+  SFXVOL99: 'SFX-Vol-99',
+  'SFX-VOL-99': 'SFX-Vol-99',
+  FLIPX1: 'FlipX-1',
+  'FLIPX-1': 'FlipX-1',
+  FLIPX2: 'FlipX-2',
+  'FLIPX-2': 'FlipX-2',
+  FLIPX3: 'FlipX-3',
+  'FLIPX-3': 'FlipX-3',
+  FLIPX4: 'FlipX-4',
+  'FLIPX-4': 'FlipX-4',
+  FLIPX5: 'FlipX-5',
+  'FLIPX-5': 'FlipX-5',
+  PLUSX1: 'PlusX-1',
+  'PLUSX-1': 'PlusX-1',
+  QUADX: 'QuadX',
+  FIBOX: 'FiboX',
+  BREAKX600: 'BreakX-600',
+  'BREAKX-600': 'BreakX-600',
+  BREAKX1200: 'BreakX-1200',
+  'BREAKX-1200': 'BreakX-1200',
+  BREAKX1800: 'BreakX-1800',
+  'BREAKX-1800': 'BreakX-1800',
+  SWITCHX600: 'SwitchX-600',
+  'SWITCHX-600': 'SwitchX-600',
+  SWITCHX1200: 'SwitchX-1200',
+  'SWITCHX-1200': 'SwitchX-1200',
+  SWITCHX1800: 'SwitchX-1800',
+  'SWITCHX-1800': 'SwitchX-1800',
+  TRENDX600: 'TrendX-600',
+  'TRENDX-600': 'TrendX-600',
+  TRENDX1200: 'TrendX-1200',
+  'TRENDX-1200': 'TrendX-1200',
+  TRENDX1800: 'TrendX-1800',
+  'TRENDX-1800': 'TrendX-1800',
+};
+
 export function isDerivSyntheticSymbol(tvSymbol: string): boolean {
   return normalizeTradingViewSymbol(tvSymbol).startsWith('DERIV:');
 }
 
+export function isWeltradeSymbol(tvSymbol: string): boolean {
+  return normalizeTradingViewSymbol(tvSymbol).startsWith('WELTRADE:');
+}
+
+export function extractWeltradeCode(raw: string): string {
+  const trimmed = raw.trim();
+  const withoutPrefix = trimmed.toUpperCase().startsWith('WELTRADE:')
+    ? trimmed.slice('WELTRADE:'.length).trim()
+    : trimmed;
+  const compact = withoutPrefix.replace(/\s+/g, '-').toUpperCase();
+  const compactNoHyphen = compact.replace(/-/g, '');
+  return WELTRADE_CANONICAL_CODES[compact] ?? WELTRADE_CANONICAL_CODES[compactNoHyphen] ?? withoutPrefix.replace(/\s+/g, '-');
+}
+
 export function normalizeTradingViewSymbol(raw: string): string {
-  const cleaned = raw.trim().toUpperCase().replace(/\s+/g, '');
+  const trimmed = raw.trim();
+  if (!trimmed) return 'CAPITALCOM:US100';
+
+  if (trimmed.toUpperCase().startsWith('WELTRADE:')) {
+    return `WELTRADE:${extractWeltradeCode(trimmed)}`;
+  }
+
+  const compactUpper = trimmed.toUpperCase().replace(/\s+/g, '-');
+  const noHyphenUpper = compactUpper.replace(/-/g, '');
+  if (WELTRADE_CANONICAL_CODES[compactUpper] || WELTRADE_CANONICAL_CODES[noHyphenUpper]) {
+    const code = WELTRADE_CANONICAL_CODES[compactUpper] ?? WELTRADE_CANONICAL_CODES[noHyphenUpper];
+    return `WELTRADE:${code}`;
+  }
+
+  const cleaned = trimmed.toUpperCase().replace(/\s+/g, '');
   if (!cleaned) return 'CAPITALCOM:US100';
   if (
     cleaned === 'V75' ||
@@ -615,8 +739,24 @@ export function normalizeTradingViewSymbol(raw: string): string {
 
 export function getCorrelatedSmtSymbol(primarySymbol: string): string {
   const normalized = normalizeTradingViewSymbol(primarySymbol);
-  const preset = TV_SYMBOL_PRESETS.find((p) => p.symbol === normalized);
+  const preset =
+    TV_SYMBOL_PRESETS.find((p) => p.symbol === normalized) ??
+    WELTRADE_SYMBOL_PRESETS.find((p) => p.symbol === normalized);
   if (preset) return preset.correlatedSmt;
+  if (normalized.startsWith('WELTRADE:')) {
+    const code = extractWeltradeCode(normalized);
+    if (code.startsWith('PainX-')) return `WELTRADE:${code.replace('PainX-', 'GainX-')}`;
+    if (code.startsWith('GainX-')) return `WELTRADE:${code.replace('GainX-', 'PainX-')}`;
+    if (code.startsWith('MAX-PainX-')) return `WELTRADE:${code.replace('MAX-PainX-', 'MAX-GainX-')}`;
+    if (code.startsWith('MAX-GainX-')) return `WELTRADE:${code.replace('MAX-GainX-', 'MAX-PainX-')}`;
+    if (code.startsWith('FX-Vol-')) return `WELTRADE:${code.replace('FX-Vol-', 'SFX-Vol-')}`;
+    if (code.startsWith('SFX-Vol-')) return `WELTRADE:${code.replace('SFX-Vol-', 'FX-Vol-')}`;
+    if (code.startsWith('FlipX-')) return code === 'WELTRADE:FlipX-1' || code === 'FlipX-1' ? 'WELTRADE:FlipX-2' : 'WELTRADE:FlipX-1';
+    if (code.startsWith('BreakX-')) return `WELTRADE:${code.replace('BreakX-', 'SwitchX-')}`;
+    if (code.startsWith('SwitchX-')) return `WELTRADE:${code.replace('SwitchX-', 'TrendX-')}`;
+    if (code.startsWith('TrendX-')) return `WELTRADE:${code.replace('TrendX-', 'SwitchX-')}`;
+    return 'WELTRADE:GainX-400';
+  }
   if (normalized.startsWith('DERIV:')) {
     if (normalized.includes('75_1S')) return 'DERIV:VOLATILITY_100_1S_INDEX';
     if (normalized.includes('100_1S')) return 'DERIV:VOLATILITY_75_1S_INDEX';
@@ -666,6 +806,11 @@ export function buildTradingViewEmbedUrl(params: {
     locale: 'en',
   });
   return `https://s.tradingview.com/widgetembed/?${qs.toString()}`;
+}
+
+export function buildWeltradeEmbedUrl(params?: { lang?: string }): string {
+  const lang = params?.lang ?? 'en';
+  return `https://weltradecharts.com/chart?lang=${encodeURIComponent(lang)}&hideFullScreen=0`;
 }
 
 export const TOP_DOWN_SEQUENCE = [

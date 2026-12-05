@@ -33,9 +33,11 @@ import {
   IctSetupAnalysis,
   isDerivSyntheticSymbol,
   isTopDownExecutionReady,
+  isWeltradeSymbol,
   normalizeTradingViewSymbol,
   SAMPLE_EURUSD_BULLISH_CANDLES,
   SAMPLE_NQ_BEARISH_CANDLES,
+  TimeframeIctDossier,
   TOP_DOWN_SEQUENCE,
   TV_TIMEFRAMES,
   TvTimeframeOption,
@@ -52,6 +54,7 @@ import {
   deriveQuantBracketFromSetup,
   type TimeMachineResult,
 } from '../lib/dayTraderQuant';
+import { FiveMinSdOverlayChart } from './FiveMinSdOverlayChart';
 import { MasterStandardReport } from './MasterStandardReport';
 import { CapturedChartFrame, TradingViewChartPanel } from './TradingViewChartPanel';
 import { type JournalStats, type ThemeMode } from './types';
@@ -162,11 +165,16 @@ export function IctDexterView({
   const [speakCopilotReplies, setSpeakCopilotReplies] = useState(true);
   const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([]);
 
-  // Quantitative OHLC + DexterLab engine state
-  const [symbol, setSymbol] = useState('NQ1!');
+  // Quantitative OHLC + DexterLab engine state + Dedicated Real 5M Overlay state
+  const [symbol, setSymbol] = useState('US100');
   const [timeframe, setTimeframe] = useState('5M');
   const [htfBias, setHtfBias] = useState<Bias>('BEARISH');
   const [candles, setCandles] = useState<Candle[]>(SAMPLE_NQ_BEARISH_CANDLES);
+  const [real5mCandles, setReal5mCandles] = useState<Candle[]>(SAMPLE_NQ_BEARISH_CANDLES);
+  const [fiveMinSource, setFiveMinSource] = useState<string>('sample');
+  const [fiveMinPrecision, setFiveMinPrecision] = useState<number>(2);
+  const [fiveMinDossier, setFiveMinDossier] = useState<TimeframeIctDossier | null>(null);
+  const [fiveMinSyncLoading, setFiveMinSyncLoading] = useState<boolean>(false);
   const [anchorHighInput, setAnchorHighInput] = useState('21456.5');
   const [anchorLowInput, setAnchorLowInput] = useState('21380.0');
   const [slBufferInput, setSlBufferInput] = useState('0.5');
@@ -223,7 +231,10 @@ export function IctDexterView({
 
   const ipdaTimeLive = useMemo(() => {
     if (latestLiveSnap?.ipdaTime) return latestLiveSnap.ipdaTime;
-    return getIpdaTimeEngineState(new Date(), isDerivSyntheticSymbol(tvSymbol));
+    return getIpdaTimeEngineState(
+      new Date(),
+      isDerivSyntheticSymbol(tvSymbol) || isWeltradeSymbol(tvSymbol),
+    );
   }, [latestLiveSnap?.ipdaTime, tvSymbol]);
 
   const isM1Ready = useMemo(
@@ -234,6 +245,15 @@ export function IctDexterView({
     () => getNextTopDownTimeframe(activeTvTf.slotName),
     [activeTvTf.slotName],
   );
+
+  function inferPrecisionForSym(sym: string, fallback = 2): number {
+    const u = sym.toUpperCase();
+    if (u.includes('JPY')) return 3;
+    if (u.includes('EUR') || u.includes('GBP') || u.includes('AUD') || u.includes('NZD') || u.includes('CAD') || u.includes('CHF')) {
+      return 5;
+    }
+    return fallback;
+  }
 
   async function runQuantitativeEngine(
     customCandles = candles,
@@ -250,9 +270,7 @@ export function IctDexterView({
     const derivedPrecision =
       typeof customPrecision === 'number'
         ? customPrecision
-        : customSymbol.includes('EUR') || customSymbol.includes('GBP') || customSymbol.includes('AUD')
-          ? 4
-          : 2;
+        : inferPrecisionForSym(customSymbol, fiveMinPrecision);
     try {
       const resp = await fetch('/api/ict/analyze-candles', {
         method: 'POST',
@@ -541,35 +559,116 @@ export function IctDexterView({
     }
   }
 
+  const syncReal5mOverlay = useCallback(
+    async (targetSym: string, targetCorrSym: string, alsoUpdateQuant = true) => {
+      setFiveMinSyncLoading(true);
+      try {
+        const qs = new URLSearchParams({
+          symbol: normalizeTradingViewSymbol(targetSym),
+          tf: '5M',
+          correlated: normalizeTradingViewSymbol(targetCorrSym),
+        });
+        const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
+        if (!resp.ok) return;
+        const snap = (await resp.json()) as LiveMtfPairResponse;
+        if (!snap.primary?.ok || snap.primary.candles.length < 5) return;
+
+        const slice5m = snap.primary.candles.slice(-45);
+        const prec = snap.primary.precision ?? inferPrecisionForSym(targetSym, 2);
+        setReal5mCandles(slice5m);
+        setFiveMinSource(snap.primary.source);
+        setFiveMinPrecision(prec);
+        setFiveMinDossier(snap.primary.ictDossier ?? null);
+
+        if (alsoUpdateQuant && snap.primary.metrics) {
+          const m = snap.primary.metrics;
+          const derivedBias: Bias =
+            snap.primary.latestSweep?.expectedDirection === 'BEARISH'
+              ? 'BEARISH'
+              : snap.primary.latestSweep?.expectedDirection === 'BULLISH'
+                ? 'BULLISH'
+                : m.zoneLabel === 'PREMIUM'
+                  ? 'BEARISH'
+                  : 'BULLISH';
+          const shortSym = snap.primary.tvSymbol.split(':')[1] ?? snap.primary.tvSymbol;
+          const highStr = m.rangeHigh.toFixed(prec);
+          const lowStr = m.rangeLow.toFixed(prec);
+          const slBuf = Number(((m.rangeHigh - m.rangeLow) * 0.015).toFixed(prec));
+          const slBufStr = String(slBuf > 0 ? slBuf : prec >= 4 ? 0.0002 : 0.5);
+
+          setSymbol(shortSym);
+          setTimeframe('5M');
+          setHtfBias(derivedBias);
+          setCandles(slice5m);
+          setAnchorHighInput(highStr);
+          setAnchorLowInput(lowStr);
+          setSlBufferInput(slBufStr);
+          void runQuantitativeEngine(
+            slice5m,
+            derivedBias,
+            highStr,
+            lowStr,
+            shortSym,
+            slBufStr,
+            '5M',
+            prec,
+          );
+        }
+      } catch {
+        // Keep last valid 5M candles if offline or rate-limited
+      } finally {
+        setFiveMinSyncLoading(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
   useEffect(() => {
-    void runQuantitativeEngine(
-      SAMPLE_NQ_BEARISH_CANDLES,
-      'BEARISH',
-      '21456.5',
-      '21380.0',
-      'NQ1!',
-      '0.5',
-      '5M',
-    );
     void fetch('/api/ict/day-trader-skill/status')
       .then((r) => r.json())
       .then((d) => {
         if (d.ok && d.status) setSkillStatus(d.status as DayTraderSkillStatusView);
       })
       .catch(() => {});
-    if (liveFeedVisionEnabled) {
-      void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, activeTvTf.slotName, false, true);
+
+    // Always hydrate real 5M candles + SD levels for the active asset on load
+    void syncReal5mOverlay(tvSymbol, correlatedSmtSymbol, true);
+
+    if (liveFeedVisionEnabled && activeTvTf.slotName !== '5M') {
+      void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, activeTvTf.slotName, false, false);
+    } else if (liveFeedVisionEnabled) {
+      void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, '5M', false, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function loadPreset(preset: 'NQ' | 'EURUSD' | 'V75') {
+  function loadPreset(preset: 'NQ' | 'EURUSD' | 'V75' | 'PAINX400' | 'FXVOL40') {
     if (preset === 'V75') {
       setTvSymbol('DERIV:VOLATILITY_75_INDEX');
       setCorrelatedSmtSymbol('DERIV:VOLATILITY_100_INDEX');
       setSymbol('VOLATILITY_75_INDEX');
       setTimeframe('5M');
-      void fetchAndCaptureTf('DERIV:VOLATILITY_75_INDEX', 'DERIV:VOLATILITY_100_INDEX', activeTvTf.slotName, false, true);
+      void syncReal5mOverlay('DERIV:VOLATILITY_75_INDEX', 'DERIV:VOLATILITY_100_INDEX', true);
+      void fetchAndCaptureTf('DERIV:VOLATILITY_75_INDEX', 'DERIV:VOLATILITY_100_INDEX', activeTvTf.slotName, false, false);
+      return;
+    }
+    if (preset === 'PAINX400') {
+      setTvSymbol('WELTRADE:PainX-400');
+      setCorrelatedSmtSymbol('WELTRADE:GainX-400');
+      setSymbol('PainX-400');
+      setTimeframe('5M');
+      void syncReal5mOverlay('WELTRADE:PainX-400', 'WELTRADE:GainX-400', true);
+      void fetchAndCaptureTf('WELTRADE:PainX-400', 'WELTRADE:GainX-400', activeTvTf.slotName, false, false);
+      return;
+    }
+    if (preset === 'FXVOL40') {
+      setTvSymbol('WELTRADE:FX-Vol-40');
+      setCorrelatedSmtSymbol('WELTRADE:SFX-Vol-40');
+      setSymbol('FX-Vol-40');
+      setTimeframe('5M');
+      void syncReal5mOverlay('WELTRADE:FX-Vol-40', 'WELTRADE:SFX-Vol-40', true);
+      void fetchAndCaptureTf('WELTRADE:FX-Vol-40', 'WELTRADE:SFX-Vol-40', activeTvTf.slotName, false, false);
       return;
     }
     if (preset === 'NQ') {
@@ -579,6 +678,10 @@ export function IctDexterView({
       setTimeframe('5M');
       setHtfBias('BEARISH');
       setCandles(SAMPLE_NQ_BEARISH_CANDLES);
+      setReal5mCandles(SAMPLE_NQ_BEARISH_CANDLES);
+      setFiveMinSource('sample');
+      setFiveMinPrecision(2);
+      setFiveMinDossier(null);
       setAnchorHighInput('21456.5');
       setAnchorLowInput('21380.0');
       setSlBufferInput('0.5');
@@ -590,6 +693,7 @@ export function IctDexterView({
         'NQ1!',
         '0.5',
         '5M',
+        2,
       );
       void fetchAndCaptureTf('CAPITALCOM:US100', 'CAPITALCOM:US500', activeTvTf.slotName, false, false);
     } else {
@@ -599,6 +703,10 @@ export function IctDexterView({
       setTimeframe('5M');
       setHtfBias('BULLISH');
       setCandles(SAMPLE_EURUSD_BULLISH_CANDLES);
+      setReal5mCandles(SAMPLE_EURUSD_BULLISH_CANDLES);
+      setFiveMinSource('sample');
+      setFiveMinPrecision(4);
+      setFiveMinDossier(null);
       setAnchorHighInput('1.0562');
       setAnchorLowInput('1.0512');
       setSlBufferInput('0.0002');
@@ -610,6 +718,7 @@ export function IctDexterView({
         'EURUSD',
         '0.0002',
         '5M',
+        4,
       );
       void fetchAndCaptureTf('FX:EURUSD', 'CAPITALCOM:DXY', activeTvTf.slotName, false, false);
     }
@@ -654,8 +763,15 @@ export function IctDexterView({
           return null;
         }
 
+        if (tfSlot === '5M' && snap.primary.candles.length >= 5) {
+          setReal5mCandles(snap.primary.candles.slice(-45));
+          setFiveMinSource(snap.primary.source);
+          setFiveMinPrecision(snap.primary.precision ?? 2);
+          setFiveMinDossier(snap.primary.ictDossier ?? null);
+        }
+
         if (syncQuantPanel && snap.primary.candles.length >= 10 && snap.primary.metrics) {
-          const recentCandles = snap.primary.candles.slice(-24);
+          const recentCandles = snap.primary.candles.slice(-45);
           const m = snap.primary.metrics;
           const prec = snap.primary.precision ?? 2;
           const derivedBias: Bias =
@@ -666,7 +782,7 @@ export function IctDexterView({
                 : m.zoneLabel === 'PREMIUM'
                   ? 'BEARISH'
                   : 'BULLISH';
-          const shortSym = (snap.primary.tvSymbol.split(':')[1] ?? snap.primary.tvSymbol).toUpperCase();
+          const shortSym = snap.primary.tvSymbol.split(':')[1] ?? snap.primary.tvSymbol;
           const highStr = m.rangeHigh.toFixed(prec);
           const lowStr = m.rangeLow.toFixed(prec);
           const slBuf = Number(((m.rangeHigh - m.rangeLow) * 0.015).toFixed(prec));
@@ -734,9 +850,14 @@ export function IctDexterView({
       setCorrelatedSmtSymbol(nextCorr);
       const shortName = normalized.split(':')[1] ?? normalized;
       setSymbol(shortName);
-      void fetchAndCaptureTf(normalized, nextCorr, activeTvTf.slotName, false, true);
+      void syncReal5mOverlay(normalized, nextCorr, true);
+      if (activeTvTf.slotName !== '5M') {
+        void fetchAndCaptureTf(normalized, nextCorr, activeTvTf.slotName, false, false);
+      } else {
+        void fetchAndCaptureTf(normalized, nextCorr, '5M', false, false);
+      }
     },
-    [activeTvTf.slotName, fetchAndCaptureTf],
+    [activeTvTf.slotName, fetchAndCaptureTf, syncReal5mOverlay],
   );
 
   const handleCorrelatedSmtChange = useCallback(
@@ -1143,28 +1264,6 @@ export function IctDexterView({
     void submitCopilotMessage(copilotInput);
   }
 
-  // SVG Candlestick + SD Overlay Geometry
-  const chartGeometry = useMemo(() => {
-    const prices = candles.flatMap((c) => [c.high, c.low]);
-    if (analysis?.dexterlabSd) {
-      prices.push(analysis.dexterlabSd.sdNeg1_0, analysis.dexterlabSd.sdNeg2_0);
-    }
-    const minP = Math.min(...prices);
-    const maxP = Math.max(...prices);
-    const pad = (maxP - minP) * 0.08 || 1;
-    const lowBound = minP - pad;
-    const highBound = maxP + pad;
-    const span = highBound - lowBound || 1;
-
-    const width = 760;
-    const height = 270;
-    const plotRight = 620;
-    const yOf = (price: number) =>
-      Math.round(height - 20 - ((price - lowBound) / span) * (height - 40));
-
-    return { width, height, plotRight, yOf };
-  }, [candles, analysis]);
-
   const capturedSet = useMemo(() => new Set(frames.map((f) => f.timeframe.toUpperCase())), [frames]);
 
   return (
@@ -1175,7 +1274,7 @@ export function IctDexterView({
             ICT 2022 + DexterLab Quantitative Market Desk
           </h2>
           <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
-            Live TradingView desk, guided Monthly -&gt; 1M top-down Co-Pilot voice/vision walkthrough, and 10-Section + 9.5 Master Standard Analysis.
+            Live TradingView &amp; Weltrade desk, guided Monthly -&gt; 1M top-down Co-Pilot voice/vision walkthrough, and 10-Section + 9.5 Master Standard Analysis.
           </p>
         </div>
 
@@ -1186,6 +1285,20 @@ export function IctDexterView({
             className="ac-primary-btn px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
           >
             Focus V75 (Deriv)
+          </button>
+          <button
+            type="button"
+            onClick={() => loadPreset('PAINX400')}
+            className="ac-glass-btn px-3 py-1.5 rounded-xl text-xs font-medium text-[#2A8556] dark:text-[#5DBE8A] cursor-pointer whitespace-nowrap"
+          >
+            Weltrade PainX 400
+          </button>
+          <button
+            type="button"
+            onClick={() => loadPreset('FXVOL40')}
+            className="ac-glass-btn px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            Weltrade FX Vol 40
           </button>
           <button
             type="button"
@@ -2162,140 +2275,19 @@ export function IctDexterView({
 
       {/* Candlestick + DexterLab SD Chart & Execution Plan */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <section className="xl:col-span-7 ac-surface rounded-2xl p-4 space-y-3">
-          <div className="flex items-center justify-between text-xs">
-            <h3 className="font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
-              {symbol} ({timeframe}) Price Delivery &amp; SD Projection Overlay
-            </h3>
-            {analysis && (
-              <span className="inline-flex items-center gap-1.5 font-mono text-[#2A8556] dark:text-[#5DBE8A]">
-                {analysis.verdict === 'BULLISH' ? (
-                  <TrendingUp className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
-                ) : (
-                  <TrendingDown className="w-3.5 h-3.5 text-rose-500" aria-hidden="true" />
-                )}
-                Verdict: {analysis.verdict} · Confluence {analysis.confluenceScore}/10
-              </span>
-            )}
-          </div>
-
-          <div className="rounded-xl bg-[#0B100E] border border-black/15 dark:border-white/10 p-2 overflow-x-auto">
-            <svg
-              data-testid="ict-sd-chart"
-              viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
-              className="w-full h-64 min-w-[540px]"
-              role="img"
-              aria-label="Candlestick and DexterLab Standard Deviation levels chart"
-            >
-              {analysis?.activeFvg && (
-                <rect
-                  x={20}
-                  y={chartGeometry.yOf(analysis.activeFvg.high)}
-                  width={chartGeometry.plotRight - 20}
-                  height={Math.max(
-                    4,
-                    chartGeometry.yOf(analysis.activeFvg.low) -
-                      chartGeometry.yOf(analysis.activeFvg.high),
-                  )}
-                  fill="rgba(0, 229, 255, 0.12)"
-                  stroke="rgba(0, 229, 255, 0.35)"
-                  strokeDasharray="3 3"
-                />
-              )}
-
-              {analysis?.sweep && (
-                <g>
-                  <line
-                    x1={20}
-                    x2={chartGeometry.plotRight}
-                    y1={chartGeometry.yOf(analysis.sweep.sweptLevel)}
-                    y2={chartGeometry.yOf(analysis.sweep.sweptLevel)}
-                    stroke="#f59e0b"
-                    strokeDasharray="4 4"
-                    strokeWidth={1.2}
-                  />
-                  <text
-                    x={chartGeometry.plotRight + 6}
-                    y={chartGeometry.yOf(analysis.sweep.sweptLevel) + 3}
-                    fill="#f59e0b"
-                    fontSize="10"
-                    fontFamily="JetBrains Mono, monospace"
-                  >
-                    SWEPT {analysis.sweep.sweptLevel}
-                  </text>
-                </g>
-              )}
-
-              {analysis?.dexterlabSd && (
-                <>
-                  <line
-                    x1={20}
-                    x2={chartGeometry.plotRight}
-                    y1={chartGeometry.yOf(analysis.dexterlabSd.sdNeg1_0)}
-                    y2={chartGeometry.yOf(analysis.dexterlabSd.sdNeg1_0)}
-                    stroke="#38bdf8"
-                    strokeDasharray="2 3"
-                    strokeWidth={1}
-                  />
-                  <text
-                    x={chartGeometry.plotRight + 6}
-                    y={chartGeometry.yOf(analysis.dexterlabSd.sdNeg1_0) + 3}
-                    fill="#38bdf8"
-                    fontSize="10"
-                    fontFamily="JetBrains Mono, monospace"
-                  >
-                    -1.0 SD {analysis.dexterlabSd.sdNeg1_0}
-                  </text>
-
-                  <line
-                    x1={20}
-                    x2={chartGeometry.plotRight}
-                    y1={chartGeometry.yOf(analysis.dexterlabSd.sdNeg2_0)}
-                    y2={chartGeometry.yOf(analysis.dexterlabSd.sdNeg2_0)}
-                    stroke="#10b981"
-                    strokeDasharray="5 3"
-                    strokeWidth={1.2}
-                  />
-                  <text
-                    x={chartGeometry.plotRight + 6}
-                    y={chartGeometry.yOf(analysis.dexterlabSd.sdNeg2_0) + 3}
-                    fill="#10b981"
-                    fontSize="10"
-                    fontFamily="JetBrains Mono, monospace"
-                  >
-                    -2.0 SD {analysis.dexterlabSd.sdNeg2_0}
-                  </text>
-                </>
-              )}
-
-              {candles.map((c, idx) => {
-                const slotW = (chartGeometry.plotRight - 40) / Math.max(candles.length, 1);
-                const cx = 30 + idx * slotW + slotW / 2;
-                const yHigh = chartGeometry.yOf(c.high);
-                const yLow = chartGeometry.yOf(c.low);
-                const yOpen = chartGeometry.yOf(c.open);
-                const yClose = chartGeometry.yOf(c.close);
-                const bullish = c.close >= c.open;
-                const color = bullish ? '#10b981' : '#ef4444';
-                const bodyTop = Math.min(yOpen, yClose);
-                const bodyH = Math.max(2, Math.abs(yClose - yOpen));
-                return (
-                  <g key={`${c.timestamp}-${idx}`}>
-                    <line x1={cx} x2={cx} y1={yHigh} y2={yLow} stroke={color} strokeWidth={1.3} />
-                    <rect
-                      x={cx - Math.max(4, slotW * 0.28)}
-                      y={bodyTop}
-                      width={Math.max(8, slotW * 0.56)}
-                      height={bodyH}
-                      fill={color}
-                      rx={1}
-                    />
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-        </section>
+        <FiveMinSdOverlayChart
+          symbol={tvSymbol}
+          shortSymbol={symbol}
+          timeframe="5M"
+          candles={real5mCandles}
+          analysis={analysis}
+          dossier={fiveMinDossier}
+          source={fiveMinSource}
+          precision={fiveMinPrecision}
+          loading={fiveMinSyncLoading}
+          themeMode={themeMode}
+          onSyncReal5m={() => void syncReal5mOverlay(tvSymbol, correlatedSmtSymbol, true)}
+        />
 
         <section className="xl:col-span-5 ac-surface rounded-2xl p-4 space-y-4">
           <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9] pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">

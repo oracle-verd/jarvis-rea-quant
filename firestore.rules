@@ -1,0 +1,184 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidUserVaultProfile(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'displayLabel',
+        'activeWorkspaceId',
+        'vaultStatus',
+        'schemaVersion',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'displayLabel',
+        'activeWorkspaceId',
+        'vaultStatus',
+        'schemaVersion',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && data.displayLabel is string
+      && data.displayLabel.size() >= 1
+      && data.displayLabel.size() <= 80
+      && data.activeWorkspaceId is string
+      && data.activeWorkspaceId.size() >= 1
+      && data.activeWorkspaceId.size() <= 64
+      && data.activeWorkspaceId.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.vaultStatus in ['ACTIVE', 'PAUSED']
+      && data.schemaVersion is int
+      && data.schemaVersion >= 1
+      && data.schemaVersion <= 100
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultShard(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'shardType',
+        'payloadVersion',
+        'snapshotIso',
+        'contentHash',
+        'dataMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'shardType',
+        'payloadVersion',
+        'snapshotIso',
+        'contentHash',
+        'dataMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId.size() >= 1
+      && data.ownerId.size() <= 128
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && data.shardType in ['WORKSPACES', 'DOSSIERS', 'HUB_AND_MEMORY']
+      && data.payloadVersion is int
+      && data.payloadVersion >= 1
+      && data.payloadVersion <= 100000000
+      && data.snapshotIso is string
+      && data.snapshotIso.size() >= 10
+      && data.snapshotIso.size() <= 40
+      && data.contentHash is string
+      && data.contentHash.size() >= 8
+      && data.contentHash.size() <= 128
+      && data.contentHash.matches('^[a-zA-Z0-9_\\-]+$')
+      && data.dataMap is map
+      && data.dataMap.keys().size() <= 24
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow list: if false;
+
+      allow create: if isValidId(userId)
+        && isOwner(userId)
+        && isValidUserVaultProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isOwner(userId)
+        && existing().ownerId == request.auth.uid
+        && isValidUserVaultProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeWorkspaceId', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['displayLabel', 'vaultStatus', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['activeWorkspaceId', 'displayLabel', 'vaultStatus', 'schemaVersion', 'updatedAt'])
+        );
+
+      allow delete: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+
+      match /vaultShards/{shardId} {
+        allow get: if isValidId(userId)
+          && isValidId(shardId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+
+        allow list: if false;
+
+        allow create: if isValidId(userId)
+          && shardId in ['workspaces', 'dossiers', 'hub']
+          && isOwner(userId)
+          && isValidVaultShard(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/users/$(userId))
+          && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+
+        allow update: if isValidId(userId)
+          && shardId in ['workspaces', 'dossiers', 'hub']
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidVaultShard(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().shardType == existing().shardType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'payloadVersion',
+            'snapshotIso',
+            'contentHash',
+            'dataMap',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(shardId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

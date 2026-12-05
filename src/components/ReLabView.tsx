@@ -401,14 +401,16 @@ export function ReLabView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">Reverse Engineering Evidence Lab (morluto/rea)</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Powered by local <span className="font-mono text-cyan-300">rea-agents</span> static analyzers; artifacts stay confined to the workspace and dynamic modes require VM verification.
+          <h2 className="text-lg font-display font-semibold tracking-tight text-[#161B18] dark:text-[#E8ECE9]">
+            Reverse Engineering Evidence Lab (morluto/rea)
+          </h2>
+          <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+            Powered by local <span className="font-mono text-[#2A8556] dark:text-[#5DBE8A]">rea-agents</span> static analyzers; artifacts stay confined to the workspace and dynamic modes require VM verification.
           </p>
         </div>
 
-        <label className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium bg-[#0d1421] border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap shrink-0">
-          <FileUp className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+        <label className="ac-glass-btn inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap shrink-0">
+          <FileUp className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
           {uploading ? 'Uploading...' : 'Upload App / Binary / Bundle'}
           <input type="file" onChange={handleFileUpload} className="sr-only" disabled={uploading} />
         </label>
@@ -418,37 +420,37 @@ export function ReLabView({
       {doctorInfo && (
         <section
           data-testid="rea-doctor-strip"
-          className="px-4 py-2.5 rounded-lg bg-[#0d1421] border border-emerald-500/25 flex flex-wrap items-center justify-between gap-3 text-xs font-mono"
+          className="ac-surface px-4 py-2.5 rounded-2xl flex flex-wrap items-center justify-between gap-3 text-xs font-mono"
         >
-          <div className="flex flex-wrap items-center gap-2.5 text-slate-300">
-            <Cpu className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-2.5 text-[#353C38] dark:text-[#CBD3CE]">
+            <Cpu className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A] shrink-0" aria-hidden="true" />
             <span>
-              rea-agents <span className="text-emerald-300">v{doctorInfo.cliVersion}</span>
+              rea-agents <span className="text-[#2A8556] dark:text-[#5DBE8A]">v{doctorInfo.cliVersion}</span>
             </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className={doctorInfo.mcp?.connected ? 'text-emerald-400' : 'text-amber-300'}>
+            <span className="text-[#646D67] dark:text-[#8E9892]" aria-hidden="true">·</span>
+            <span className={doctorInfo.mcp?.connected ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-amber-700 dark:text-amber-300'}>
               {doctorInfo.mcp?.connected
                 ? `MCP Connected (${doctorInfo.mcp.toolCount} tools · ${doctorInfo.mcp.promptCount} prompts)`
                 : `${doctorInfo.commandCount} CLI / ${doctorInfo.mcpToolCount} MCP specs`}
             </span>
-            <span className="text-slate-600" aria-hidden="true">·</span>
-            <span className="text-cyan-300">JS / PE / ELF / Mach-O / APK / WASM / SQLite / BEAM / GGUF / UEFI</span>
+            <span className="text-[#646D67] dark:text-[#8E9892]" aria-hidden="true">·</span>
+            <span className="text-teal-700 dark:text-cyan-300">JS / PE / ELF / Mach-O / APK / WASM / SQLite / BEAM / GGUF / UEFI</span>
           </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-[#646D67] dark:text-[#8E9892]">
             {doctorInfo.installedTools?.map((tool) => (
-              <span key={tool.id} className={tool.available ? 'text-emerald-300' : 'text-slate-500'}>
+              <span key={tool.id} className={tool.available ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'opacity-60'}>
                 {tool.id}: {tool.available ? 'ready' : 'missing'}
               </span>
             ))}
             {doctorInfo.externalProviders.map((prov) => (
-              <span key={prov.id} className={prov.available ? 'text-emerald-300' : 'text-slate-500'}>
+              <span key={prov.id} className={prov.available ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'opacity-60'}>
                 {prov.id}: {prov.available ? 'ready' : 'host-optional'}
               </span>
             ))}
             <button
               type="button"
               onClick={() => void refreshDoctorAndMcp()}
-              className="px-2 py-0.5 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer"
+              className="ac-glass-btn px-2 py-0.5 rounded-lg cursor-pointer"
             >
               Refresh Engine
             </button>
@@ -457,22 +459,22 @@ export function ReLabView({
       )}
 
       {/* Acquire & Reverse Engineer External App */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-cyan-500/30 space-y-3">
+      <section className="ac-surface p-4 rounded-2xl space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <Globe className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-100">
+            <Globe className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
               Acquire &amp; Reverse Engineer Any External App (morluto/rea)
             </h3>
           </div>
-          <span className="text-[11px] font-mono text-slate-400">
+          <span className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
             Supports https:// URLs · github:owner/repo · npm:package · or App Name
           </span>
         </div>
 
         <form onSubmit={handleAcquireAndRebuild} className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-end">
           <div className="lg:col-span-5">
-            <label htmlFor="rea-external-target" className="block text-xs text-slate-400 mb-1.5">
+            <label htmlFor="rea-external-target" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
               External Target
             </label>
             <input
@@ -481,11 +483,11 @@ export function ReLabView({
               value={externalTarget}
               onChange={(e) => setExternalTarget(e.target.value)}
               placeholder="e.g. Netflix, https://example.com, github:morluto/rea, npm:zod"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] placeholder:text-[#646D67] dark:placeholder:text-[#8E9892] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             />
           </div>
           <div className="lg:col-span-4">
-            <label htmlFor="rea-external-instructions" className="block text-xs text-slate-400 mb-1.5">
+            <label htmlFor="rea-external-instructions" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
               Rebuild / Inspection Notes (Optional)
             </label>
             <input
@@ -494,14 +496,14 @@ export function ReLabView({
               value={externalInstructions}
               onChange={(e) => setExternalInstructions(e.target.value)}
               placeholder="e.g. Clean-room interactive UI with dark dashboard"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] placeholder:text-[#646D67] dark:placeholder:text-[#8E9892] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             />
           </div>
           <div className="lg:col-span-3">
             <button
               type="submit"
               disabled={acquiring || !externalTarget.trim()}
-              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/20 text-cyan-200 border border-cyan-500/50 hover:bg-cyan-500/30 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="w-full ac-primary-btn inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
               {acquiring ? 'Acquiring & Rebuilding...' : 'REA & Build Interactive App'}
@@ -514,13 +516,13 @@ export function ReLabView({
       {rebuiltApps.length > 0 && (
         <section
           data-testid="rebuilt-apps-panel"
-          className="p-4 rounded-lg bg-[#0d1421] border border-emerald-500/30 space-y-3"
+          className="ac-surface p-4 rounded-2xl space-y-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
-            <h3 className="text-sm font-semibold text-slate-100">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
               Rebuilt Interactive Apps ({rebuiltApps.length})
             </h3>
-            <span className="text-[11px] font-mono text-emerald-400">
+            <span className="text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A]">
               Sandboxed Clean-Room Tab Ready
             </span>
           </div>
@@ -528,20 +530,20 @@ export function ReLabView({
             {rebuiltApps.map((app) => (
               <div
                 key={app.appId}
-                className="p-3.5 rounded-md bg-[#070b12] border border-slate-800 flex flex-col justify-between gap-3"
+                className="ac-surface-muted p-3.5 rounded-xl flex flex-col justify-between gap-3"
               >
                 <div className="space-y-1 min-w-0">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-100 truncate">{app.title}</span>
-                    <span className="text-[11px] font-mono text-cyan-300 uppercase shrink-0">
+                    <span className="text-xs font-semibold text-[#161B18] dark:text-[#E8ECE9] truncate">{app.title}</span>
+                    <span className="text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A] uppercase shrink-0">
                       {app.targetKind}
                     </span>
                   </div>
-                  <div className="text-[11px] font-mono text-slate-400 truncate">{app.targetInput}</div>
-                  <p className="text-xs text-slate-300 leading-relaxed line-clamp-2">{app.summary}</p>
+                  <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] truncate">{app.targetInput}</div>
+                  <p className="text-xs text-[#353C38] dark:text-[#CBD3CE] leading-relaxed line-clamp-2">{app.summary}</p>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800/80">
-                  <span className="text-[11px] font-mono text-slate-500">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-black/[0.08] dark:border-white/[0.08]">
+                  <span className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
                     {new Date(app.createdAtUtc).toLocaleTimeString('en-US', { hour12: false })}
                   </span>
                   <a
@@ -549,7 +551,7 @@ export function ReLabView({
                     target="_blank"
                     rel="noopener noreferrer"
                     data-testid={`open-rebuilt-app-${app.appId}`}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-500/25 whitespace-nowrap"
+                    className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-[#2A8556] dark:text-[#5DBE8A] whitespace-nowrap"
                   >
                     <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                     Open in New Tab
@@ -562,17 +564,17 @@ export function ReLabView({
       )}
 
       {/* Controls Bar */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
+      <section className="ac-surface p-4 rounded-2xl space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-4 gap-4 items-end">
           <div>
-            <label htmlFor="rea-artifact-select" className="block text-xs text-slate-400 mb-1.5">
+            <label htmlFor="rea-artifact-select" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
               Target Artifact
             </label>
             <select
               id="rea-artifact-select"
               value={currentArtifact}
               onChange={(e) => setSelectedArtifact(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             >
               {artifacts.map((a) => (
                 <option key={a.name} value={a.name}>
@@ -583,14 +585,14 @@ export function ReLabView({
           </div>
 
           <div>
-            <label htmlFor="rea-mode-select" className="block text-xs text-slate-400 mb-1.5">
+            <label htmlFor="rea-mode-select" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
               Analysis Mode
             </label>
             <select
               id="rea-mode-select"
               value={mode}
               onChange={(e) => setMode(e.target.value as AnalysisMode)}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             >
               {ALL_MODES.map((m) => (
                 <option key={m.value} value={m.value}>
@@ -601,14 +603,14 @@ export function ReLabView({
           </div>
 
           <div>
-            <label htmlFor="rea-probe-select" className="block text-xs text-slate-400 mb-1.5">
+            <label htmlFor="rea-probe-select" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
               morluto/rea Probe
             </label>
             <select
               id="rea-probe-select"
               value={reaProbe}
               onChange={(e) => setReaProbe(e.target.value as ReaProbeId)}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             >
               {ALLOWED_REA_PROBES.map((probe) => (
                 <option key={probe} value={probe}>
@@ -623,28 +625,28 @@ export function ReLabView({
               type="button"
               onClick={handleRunAnalysis}
               disabled={running || !currentArtifact}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0 w-full md:w-auto"
+              className="ac-primary-btn inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0 w-full md:w-auto"
             >
               <Play className="w-3.5 h-3.5" aria-hidden="true" />
               {running ? 'Running REA Probes...' : 'Run Analysis'}
             </button>
-            <span className="text-xs font-mono text-slate-400 whitespace-nowrap">
+            <span className="text-xs font-mono text-[#646D67] dark:text-[#8E9892] whitespace-nowrap">
               {STATIC_MODES.includes(mode) ? 'Static Gate: Safe' : 'Dynamic Gate'}
             </span>
           </div>
         </div>
 
         {requiresSandbox && (
-          <div className="p-3 rounded-md bg-amber-500/10 border border-amber-500/35 text-xs text-amber-200 flex items-center gap-2">
-            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-300" aria-hidden="true" />
+          <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
+            <ShieldAlert className="w-4 h-4 shrink-0 text-amber-500" aria-hidden="true" />
             <span>
-              Dynamic/runtime analysis is blocked while Sandbox is Static-Only. Confirm isolated VM execution via "Verify Sandbox" in the top bar or switch to a static mode.
+              Dynamic/runtime analysis is blocked while Sandbox is Static-Only. Confirm isolated VM execution via &ldquo;Static Lock / VM Verified&rdquo; in the top bar or switch to a static mode.
             </span>
           </div>
         )}
 
         {errorMsg && (
-          <div role="alert" className="p-3 rounded-md bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 font-mono">
+          <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 font-mono">
             {errorMsg}
           </div>
         )}
@@ -652,13 +654,13 @@ export function ReLabView({
 
       {/* Evidence Ledger + Saved Reports */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <section className="lg:col-span-8 p-5 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
-            <h3 className="text-sm font-semibold text-slate-100">Evidence Ledger</h3>
+        <section className="lg:col-span-8 ac-surface p-5 rounded-2xl space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-black/[0.08] dark:border-white/[0.08]">
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">Evidence Ledger</h3>
             {displayedReport && (
               <span
                 className={`text-xs font-mono ${
-                  displayedReport.status === 'success' ? 'text-emerald-400' : 'text-rose-400'
+                  displayedReport.status === 'success' ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-600 dark:text-rose-400'
                 }`}
               >
                 {displayedReport.status.toUpperCase()} · {displayedReport.analysisMode}
@@ -667,62 +669,62 @@ export function ReLabView({
           </div>
 
           {!displayedReport ? (
-            <div className="py-10 text-center text-xs text-slate-400">
-              No Evidence Ledger report selected. Select an artifact above and click "Run Analysis".
+            <div className="py-10 text-center text-xs text-[#646D67] dark:text-[#8E9892]">
+              No Evidence Ledger report selected. Select an artifact above and click &ldquo;Run Analysis&rdquo;.
             </div>
           ) : (
             <div className="space-y-4 text-xs">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-slate-800/70">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pb-4 border-b border-black/[0.08] dark:border-white/[0.08]">
                 <div>
-                  <span className="text-slate-400 block">Target Artifact</span>
-                  <span className="font-mono text-slate-100">{displayedReport.targetMetadata.artifactName}</span>
+                  <span className="text-[#646D67] dark:text-[#8E9892] block">Target Artifact</span>
+                  <span className="font-mono text-[#161B18] dark:text-[#E8ECE9]">{displayedReport.targetMetadata.artifactName}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block">Detected Format</span>
-                  <span className="font-mono text-cyan-300">
+                  <span className="text-[#646D67] dark:text-[#8E9892] block">Detected Format</span>
+                  <span className="font-mono text-teal-700 dark:text-cyan-300">
                     {displayedReport.reaEngine?.detectedFormat
                       ? `${displayedReport.targetMetadata.magicFormat} (${displayedReport.reaEngine.detectedFormat})`
                       : displayedReport.targetMetadata.magicFormat}
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block">Size &amp; Shannon Entropy</span>
-                  <span className="font-mono tabular-nums text-slate-200">
+                  <span className="text-[#646D67] dark:text-[#8E9892] block">Size &amp; Shannon Entropy</span>
+                  <span className="font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]">
                     {displayedReport.targetMetadata.sizeBytes} bytes · {displayedReport.targetMetadata.shannonEntropy} bits/byte
                   </span>
                 </div>
                 <div>
-                  <span className="text-slate-400 block">SHA-256 Digest</span>
-                  <span className="font-mono text-slate-300 break-all">{displayedReport.targetMetadata.sha256}</span>
+                  <span className="text-[#646D67] dark:text-[#8E9892] block">SHA-256 Digest</span>
+                  <span className="font-mono text-[#353C38] dark:text-[#CBD3CE] break-all">{displayedReport.targetMetadata.sha256}</span>
                 </div>
               </div>
 
               {displayedReport.reaEngine && displayedReport.reaEngine.probes.length > 0 && (
                 <div className="space-y-2.5">
-                  <h4 className="font-medium text-slate-300">
+                  <h4 className="font-medium text-[#161B18] dark:text-[#E8ECE9]">
                     morluto/rea Probe Results (v{displayedReport.reaEngine.cliVersion})
                   </h4>
                   <div className="space-y-2">
                     {displayedReport.reaEngine.probes.map((probe) => (
                       <div
                         key={probe.command}
-                        className="p-3 rounded bg-[#070b12] border border-slate-800/90 space-y-1.5 font-mono text-[11px]"
+                        className="ac-surface-muted p-3 rounded-xl space-y-1.5 font-mono text-[11px]"
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="text-cyan-300 font-semibold">{probe.command}</span>
-                          <span className={probe.ok ? 'text-emerald-400' : 'text-amber-300'}>
+                          <span className="text-teal-700 dark:text-cyan-300 font-semibold">{probe.command}</span>
+                          <span className={probe.ok ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-amber-700 dark:text-amber-300'}>
                             {probe.ok ? 'EVIDENCE CAPTURED' : 'PROVIDER NOTE'}
                           </span>
                         </div>
                         {probe.evidenceId && (
-                          <div className="text-slate-500 truncate">evidence_id: {probe.evidenceId}</div>
+                          <div className="text-[#646D67] dark:text-[#8E9892] truncate">evidence_id: {probe.evidenceId}</div>
                         )}
                         {probe.ok ? (
-                          <pre className="text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">
+                          <pre className="text-[#353C38] dark:text-[#CBD3CE] overflow-x-auto whitespace-pre-wrap break-words">
                             {JSON.stringify(probe.summary, null, 2)}
                           </pre>
                         ) : (
-                          <div className="text-amber-200/90">{probe.error}</div>
+                          <div className="text-amber-700 dark:text-amber-200">{probe.error}</div>
                         )}
                       </div>
                     ))}
@@ -731,8 +733,8 @@ export function ReLabView({
               )}
 
               <div>
-                <h4 className="font-medium text-slate-300 mb-2">Static Indicators</h4>
-                <ul className="space-y-1.5 text-slate-200 font-mono">
+                <h4 className="font-medium text-[#161B18] dark:text-[#E8ECE9] mb-2">Static Indicators</h4>
+                <ul className="space-y-1.5 text-[#353C38] dark:text-[#CBD3CE] font-mono">
                   {displayedReport.staticFindings.suspiciousIndicators.map((ind, idx) => (
                     <li key={idx} className="leading-relaxed">
                       • {ind}
@@ -743,36 +745,36 @@ export function ReLabView({
 
               {displayedReport.staticFindings.printableStringsSample.length > 0 && (
                 <div>
-                  <h4 className="font-medium text-slate-300 mb-2">Extracted Printable Strings</h4>
-                  <pre className="p-3 rounded bg-[#070b12] border border-slate-800 font-mono text-[11px] text-slate-300 overflow-x-auto">
+                  <h4 className="font-medium text-[#161B18] dark:text-[#E8ECE9] mb-2">Extracted Printable Strings</h4>
+                  <pre className="ac-surface-muted p-3 rounded-xl font-mono text-[11px] text-[#353C38] dark:text-[#CBD3CE] overflow-x-auto">
                     {displayedReport.staticFindings.printableStringsSample.join('\n')}
                   </pre>
                 </div>
               )}
 
-              <div className="pt-3 border-t border-slate-800/70 space-y-1.5">
+              <div className="pt-3 border-t border-black/[0.08] dark:border-white/[0.08] space-y-1.5">
                 <div>
-                  <span className="text-slate-400">Reconstructed Logic: </span>
-                  <span className="text-slate-200">{displayedReport.reconstructedLogic}</span>
+                  <span className="text-[#646D67] dark:text-[#8E9892]">Reconstructed Logic: </span>
+                  <span className="text-[#161B18] dark:text-[#E8ECE9]">{displayedReport.reconstructedLogic}</span>
                 </div>
                 <div>
-                  <span className="text-slate-400">Next Verification Step: </span>
-                  <span className="text-cyan-300">{displayedReport.confidenceAndNextStep}</span>
+                  <span className="text-[#646D67] dark:text-[#8E9892]">Next Verification Step: </span>
+                  <span className="text-teal-700 dark:text-cyan-300">{displayedReport.confidenceAndNextStep}</span>
                 </div>
               </div>
 
               {/* AI Evidence Reconstruction & Interactive App Rebuild */}
               {displayedReport.ok && (
-                <div className="pt-4 border-t border-slate-800/80 space-y-3">
+                <div className="pt-4 border-t border-black/[0.08] dark:border-white/[0.08] space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h4 className="font-medium text-slate-200">
+                    <h4 className="font-medium text-[#161B18] dark:text-[#E8ECE9]">
                       JARVIS Logic &amp; Architecture Reconstruction
                     </h4>
                     <button
                       type="button"
                       onClick={handleRebuildFromActiveReport}
                       disabled={rebuildingFromReport}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                      className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium text-[#2A8556] dark:text-[#5DBE8A] disabled:opacity-45 cursor-pointer whitespace-nowrap"
                     >
                       <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                       {rebuildingFromReport ? 'Synthesizing App...' : 'Build Interactive App'}
@@ -788,13 +790,13 @@ export function ReLabView({
                       value={question}
                       onChange={(e) => setQuestion(e.target.value)}
                       placeholder="Ask JARVIS what this artifact does based strictly on REA evidence..."
-                      className="flex-1 bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+                      className="flex-1 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
                     />
                     <button
                       type="button"
                       onClick={handleReconstructLogic}
                       disabled={explaining}
-                      className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+                      className="ac-primary-btn inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
                     >
                       <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                       {explaining ? 'Reconstructing...' : 'Reconstruct Logic'}
@@ -803,7 +805,7 @@ export function ReLabView({
                   {aiReconstruction && (
                     <pre
                       data-testid="rea-ai-reconstruction"
-                      className="p-3.5 rounded bg-[#070b12] border border-cyan-500/30 font-mono text-[11px] text-slate-200 whitespace-pre-wrap break-words leading-relaxed"
+                      className="ac-surface-muted p-3.5 rounded-xl font-mono text-[11px] text-[#161B18] dark:text-[#E8ECE9] whitespace-pre-wrap break-words leading-relaxed"
                     >
                       {aiReconstruction}
                     </pre>
@@ -814,12 +816,12 @@ export function ReLabView({
           )}
         </section>
 
-        <section className="lg:col-span-4 p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-3">
-          <h3 className="text-sm font-semibold text-slate-100 pb-2 border-b border-slate-800/80">
+        <section className="lg:col-span-4 ac-surface p-4 rounded-2xl space-y-3">
+          <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9] pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
             Saved Evidence Logs ({reports.length})
           </h3>
           {reports.length === 0 ? (
-            <p className="text-xs text-slate-400 py-4">No persisted reports yet. Run an analysis to generate one.</p>
+            <p className="text-xs text-[#646D67] dark:text-[#8E9892] py-4">No persisted reports yet. Run an analysis to generate one.</p>
           ) : (
             <div className="space-y-1.5 max-h-[420px] overflow-y-auto">
               {reports.map((rep) => {
@@ -832,19 +834,19 @@ export function ReLabView({
                       setActiveReport(rep);
                       setAiReconstruction(null);
                     }}
-                    className={`w-full text-left p-2.5 rounded-md border text-xs transition-colors cursor-pointer ${
+                    className={`w-full text-left p-2.5 rounded-xl border text-xs transition-colors cursor-pointer ${
                       selected
-                        ? 'bg-cyan-500/12 border-cyan-500/40 text-slate-100'
-                        : 'bg-[#070b12] border-slate-800 text-slate-300 hover:border-slate-700'
+                        ? 'bg-[#1C211E] text-white border-[#1C211E] dark:bg-[#2C322E] dark:border-[#5DBE8A]/45 dark:text-[#E8ECE9]'
+                        : 'ac-surface-muted hover:border-black/20 dark:hover:border-white/20'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 font-mono">
                       <span className="truncate font-medium">{rep.targetMetadata.artifactName}</span>
-                      <span className={rep.status === 'success' ? 'text-emerald-400' : 'text-rose-400'}>
+                      <span className={rep.status === 'success' ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}>
                         {rep.status}
                       </span>
                     </div>
-                    <div className="text-[11px] text-slate-400 font-mono mt-1 truncate">
+                    <div className={`text-[11px] font-mono mt-1 truncate ${selected ? 'text-white/75' : 'text-[#646D67] dark:text-[#8E9892]'}`}>
                       {rep.analysisMode} · {new Date(rep.timestampUtc).toLocaleTimeString('en-US', { hour12: false })}
                     </div>
                   </button>
@@ -858,16 +860,16 @@ export function ReLabView({
       {/* Reverse Engineer Anything MCP Console */}
       <section
         data-testid="rea-mcp-console"
-        className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4"
+        className="ac-surface p-4 rounded-2xl space-y-4"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
           <div className="flex items-center gap-2">
-            <Terminal className="w-4 h-4 text-cyan-300 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-100">
+            <Terminal className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
               Reverse Engineer Anything MCP Console ({mcpTools.length || doctorInfo?.mcpToolCount || 263} Tools · {mcpPrompts.length || doctorInfo?.mcpPromptCount || 6} Prompts)
             </h3>
           </div>
-          <span className="text-[11px] font-mono text-emerald-400">
+          <span className="text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A]">
             {doctorInfo?.mcp?.connected
               ? `Live stdio MCP · ${doctorInfo.mcp.serverName}@${doctorInfo.mcp.serverVersion}`
               : 'Stdio MCP Ready (.mcp.json)'}
@@ -877,7 +879,7 @@ export function ReLabView({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
           <div className="lg:col-span-5 space-y-3">
             <div>
-              <label htmlFor="rea-mcp-search" className="block text-xs text-slate-400 mb-1.5">
+              <label htmlFor="rea-mcp-search" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
                 Filter MCP Tools
               </label>
               <input
@@ -886,19 +888,19 @@ export function ReLabView({
                 value={mcpSearch}
                 onChange={(e) => setMcpSearch(e.target.value)}
                 placeholder="Search 263 MCP tools (e.g. recover_javascript, binary_session, wasm)..."
-                className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+                className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] placeholder:text-[#646D67] dark:placeholder:text-[#8E9892] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
               />
             </div>
 
             <div>
-              <label htmlFor="rea-mcp-tool-select" className="block text-xs text-slate-400 mb-1.5">
+              <label htmlFor="rea-mcp-tool-select" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
                 MCP Tool ({filteredMcpTools.length} shown)
               </label>
               <select
                 id="rea-mcp-tool-select"
                 value={activeMcpToolMeta?.name ?? selectedMcpTool}
                 onChange={(e) => handleSelectMcpTool(e.target.value)}
-                className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+                className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
               >
                 {filteredMcpTools.length === 0 ? (
                   <option value={selectedMcpTool}>
@@ -915,11 +917,11 @@ export function ReLabView({
             </div>
 
             {activeMcpToolMeta && (
-              <div className="p-3 rounded bg-[#070b12] border border-slate-800 space-y-1.5 text-xs">
-                <div className="font-mono text-cyan-300 font-semibold">{activeMcpToolMeta.name}</div>
-                <p className="text-slate-300 leading-relaxed">{activeMcpToolMeta.description}</p>
+              <div className="ac-surface-muted p-3 rounded-xl space-y-1.5 text-xs">
+                <div className="font-mono text-teal-700 dark:text-cyan-300 font-semibold">{activeMcpToolMeta.name}</div>
+                <p className="text-[#353C38] dark:text-[#CBD3CE] leading-relaxed">{activeMcpToolMeta.description}</p>
                 {activeMcpToolMeta.inputSchema?.properties && (
-                  <div className="text-[11px] font-mono text-slate-400 pt-1">
+                  <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] pt-1">
                     Params: {Object.keys(activeMcpToolMeta.inputSchema.properties).join(', ') || 'none'}
                   </div>
                 )}
@@ -927,8 +929,8 @@ export function ReLabView({
             )}
 
             {mcpPrompts.length > 0 && (
-              <div className="p-3 rounded bg-[#070b12] border border-slate-800 space-y-2">
-                <div className="text-[11px] font-mono text-slate-400">
+              <div className="ac-surface-muted p-3 rounded-xl space-y-2">
+                <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
                   Guided MCP Prompts ({mcpPrompts.length}) — click to filter related tools
                 </div>
                 <div className="flex flex-wrap gap-1.5">
@@ -945,7 +947,7 @@ export function ReLabView({
                         );
                         if (matched) handleSelectMcpTool(matched.name);
                       }}
-                      className="px-2 py-1 rounded text-[11px] font-mono bg-[#0d1421] border border-slate-700 text-cyan-300 hover:border-cyan-500/50 cursor-pointer"
+                      className="ac-glass-btn px-2 py-1 rounded-lg text-[11px] font-mono text-teal-700 dark:text-cyan-300 cursor-pointer"
                     >
                       {p.name}
                     </button>
@@ -957,7 +959,7 @@ export function ReLabView({
 
           <div className="lg:col-span-7 space-y-3">
             <div>
-              <label htmlFor="rea-mcp-args" className="block text-xs text-slate-400 mb-1.5">
+              <label htmlFor="rea-mcp-args" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1.5">
                 Arguments JSON (relative paths resolve inside workspace artifacts)
               </label>
               <textarea
@@ -965,7 +967,7 @@ export function ReLabView({
                 rows={4}
                 value={mcpArgsJson}
                 onChange={(e) => setMcpArgsJson(e.target.value)}
-                className="w-full bg-[#070b12] border border-slate-700/80 rounded-md p-3 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+                className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl p-3 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
               />
             </div>
 
@@ -975,7 +977,7 @@ export function ReLabView({
                   type="button"
                   onClick={handleExecuteMcpTool}
                   disabled={mcpRunning || !activeMcpToolMeta}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/20 text-cyan-200 border border-cyan-500/50 hover:bg-cyan-500/30 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                  className="ac-primary-btn inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
                 >
                   <Play className="w-3.5 h-3.5" aria-hidden="true" />
                   {mcpRunning ? 'Executing MCP Tool...' : 'Execute MCP Tool'}
@@ -987,19 +989,19 @@ export function ReLabView({
                       setMcpResult(null);
                       setMcpError(null);
                     }}
-                    className="px-3 py-2 rounded-md text-xs font-mono border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    className="ac-glass-btn px-3 py-2 rounded-xl text-xs font-mono cursor-pointer"
                   >
                     Clear Output
                   </button>
                 )}
               </div>
-              <span className="text-[11px] font-mono text-slate-400">
+              <span className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
                 Dynamic tools (Frida/LLDB/GDB) enforce Sandbox Verified lock
               </span>
             </div>
 
             {mcpError && (
-              <div role="alert" className="p-3 rounded-md bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 font-mono">
+              <div role="alert" className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 font-mono">
                 {mcpError}
               </div>
             )}
@@ -1007,7 +1009,7 @@ export function ReLabView({
             {mcpResult && (
               <pre
                 data-testid="mcp-call-result"
-                className="p-3.5 rounded bg-[#070b12] border border-cyan-500/30 font-mono text-[11px] text-slate-200 max-h-[300px] overflow-auto whitespace-pre-wrap break-words"
+                className="ac-surface-muted p-3.5 rounded-xl font-mono text-[11px] text-[#161B18] dark:text-[#E8ECE9] max-h-[300px] overflow-auto whitespace-pre-wrap break-words"
               >
                 {mcpResult}
               </pre>

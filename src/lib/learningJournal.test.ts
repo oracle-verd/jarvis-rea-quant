@@ -4,8 +4,8 @@ import {
   classifyQuadrant,
   computeJournalStats,
   evaluateWeightUpdateGate,
-  TradeRecord,
-} from './learningJournal';
+  type TradeRecord,
+} from './learningJournal.ts';
 
 test('classifyQuadrant separates process from outcome', () => {
   assert.equal(classifyQuadrant(true, 2.5), 'GOOD_PROCESS_WIN');

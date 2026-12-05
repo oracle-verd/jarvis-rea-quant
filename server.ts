@@ -4,16 +4,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  addTradeRecord,
   appendCommand,
-  applyOrGateRuleWeight,
   ensureWorkspaceSeeded,
   listArtifacts,
   listEvidenceReports,
   listRebuiltApps,
   readArtifactBytes,
   readEvidenceReportById,
-  readJournal,
   readRebuiltAppHtml,
   readState,
   saveArtifact,
@@ -28,7 +25,32 @@ import {
   synthesizeReaReportWithGemini,
   synthesizeSpeechWithGemini,
 } from './server/geminiService.ts';
-import { fetchLiveMtfPairSnapshot } from './server/marketDataService.ts';
+import {
+  deleteAssetAnalysis,
+  formatAssetDossierForPrompt,
+  formatIpdaLookbackSummary,
+  formatIpdaTimeSummary,
+  getAssetDossier,
+  listAssetDossiers,
+  listAssetDossierSummaries,
+  recordAssetAnalysis,
+  startAssetTrackerLoop,
+  verifyAssetWithLiveMarket,
+} from './server/assetLedger.ts';
+import {
+  fetchFull8TfTelemetrySnapshot,
+  fetchLiveMtfPairSnapshot,
+  fetchLiveOhlcvCandles,
+} from './server/marketDataService.ts';
+import {
+  evaluateUnifiedDayTraderSuite,
+  getDayTraderSkillStatus,
+  runDayTraderCongressPtrCli,
+  runDayTraderFactsCli,
+  runDayTraderNewsCli,
+  runPythonBudgetAndRiskCheck,
+} from './server/dayTraderBridge.ts';
+import { parseMasterAnalysisLevels } from './src/lib/ipdaEngine.ts';
 import {
   forgetMemoryFact,
   type MemoryCategory,
@@ -59,6 +81,39 @@ import {
 } from './server/reaMcpClient.ts';
 import { getHostTelemetry } from './server/telemetry.ts';
 import { attachVoiceLiveServer } from './server/voiceLive.ts';
+import {
+  addTradeToActiveWorkspace,
+  applyRuleWeightToActiveWorkspace,
+  type BrokerAdapterId,
+  closePaperPositionManually,
+  computeWorkspaceCapitalMetrics,
+  createWorkspaceAccount,
+  evaluateAllWorkspacesPaperPositions,
+  getActiveWorkspace,
+  getBrokerAdapterEnvStatus,
+  listWorkspacesSummary,
+  openPaperPositionInWorkspace,
+  type ReadinessStepState,
+  setWorkspaceAgentPauseOrCooldown,
+  switchActiveWorkspace,
+  updateWorkspaceBrokerGuard,
+  updateWorkspaceReadinessStep,
+} from './server/autonomousWorkspaceStore.ts';
+import {
+  readAutonomousHubState,
+  runAutonomousCycleNow,
+  runAutonomousTrainingEpochNow,
+  runHistoricalBacktestRequest,
+  runLiveWatchlistScan,
+  setContinuousLoopEnabled,
+  startAutonomousBrainLoop,
+} from './server/autonomousOrchestrator.ts';
+import {
+  getPublicTelegramStatus,
+  sendTelegramAlert,
+  type TelegramAlertToggles,
+  updateTelegramConfig,
+} from './server/telegramNotifier.ts';
 import { type RoutineRule } from './src/lib/mark57Protocol.ts';
 import {
   analyzeIct2022Setup,
@@ -84,6 +139,8 @@ const VALID_MODES = new Set<JarvisMode>(['CORE', 'RE-LAB', 'ICT-DEXTER', 'LEARNI
 async function startServer() {
   ensureWorkspaceSeeded();
   startRoutineScheduler();
+  startAssetTrackerLoop();
+  startAutonomousBrainLoop();
 
   const app = express();
   app.use(express.json({ limit: '25mb' }));
@@ -93,7 +150,8 @@ async function startServer() {
     const state = readState();
     const artifacts = listArtifacts();
     const logs = listEvidenceReports();
-    const journal = readJournal();
+    const activeWorkspace = getActiveWorkspace();
+    const workspaceList = listWorkspacesSummary();
     const ny = getNyKillzoneStatus();
     const telemetry = getHostTelemetry();
 
@@ -103,9 +161,12 @@ async function startServer() {
       ny,
       artifacts,
       logsCount: logs.length,
-      journalStats: computeJournalStats(journal.trades),
+      journalStats: computeJournalStats(activeWorkspace.trades),
       rebuiltApps: listRebuiltApps(),
       telemetry,
+      activeWorkspace,
+      workspaces: workspaceList.workspaces,
+      capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
     });
   });
 
@@ -252,7 +313,7 @@ async function startServer() {
     const lower = command.toLowerCase();
     const state = readState();
     const artifacts = listArtifacts();
-    const journal = readJournal();
+    const activeWs = getActiveWorkspace();
 
     let reply = '';
     const reaDirective = extractReaDirective(command);
@@ -304,7 +365,7 @@ async function startServer() {
           sandboxVerified: state.sandboxVerified,
           maxRiskPct: state.maxRiskPct,
           artifacts: artifacts.map((a) => a.name),
-          tradeCount: journal.trades.length,
+          tradeCount: activeWs.trades.length,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to reach Gemini API.';
@@ -649,10 +710,47 @@ async function startServer() {
       }
       const ny = getNyKillzoneStatus();
       const symbol = String(req.body?.symbol ?? 'CME_MINI:NQ1!');
+      const correlatedSymbol = req.body?.correlatedSymbol ? String(req.body.correlatedSymbol) : undefined;
+      const tradingViewInterval = req.body?.tradingViewInterval ? String(req.body.tradingViewInterval) : '5M';
+      const accountBudgetUsd = Number(req.body?.accountBudgetUsd ?? 5000);
+
+      const fullMtf = await fetchFull8TfTelemetrySnapshot(symbol, correlatedSymbol).catch(() => null);
+      const liveSnap = await fetchLiveMtfPairSnapshot(symbol, tradingViewInterval, correlatedSymbol).catch(() => null);
+      const assetDossierContext = formatAssetDossierForPrompt(symbol);
+      const ipdaTimeSummary = (fullMtf?.ipdaTime ?? liveSnap?.ipdaTime)
+        ? formatIpdaTimeSummary((fullMtf?.ipdaTime ?? liveSnap?.ipdaTime)!)
+        : undefined;
+      const ipdaLookbackSummary = formatIpdaLookbackSummary(fullMtf?.ipdaLookback ?? liveSnap?.ipdaLookback);
+
+      let dayTraderPrecheckPrompt: string | undefined;
+      if (fullMtf?.simulationCandles && fullMtf.simulationCandles.length >= 12) {
+        const simDossier =
+          fullMtf.dossiersByTf[fullMtf.simulationTimeframe] ?? fullMtf.dossiersByTf['5M'] ?? fullMtf.dossiersByTf['15M'];
+        const lastC = fullMtf.simulationCandles[fullMtf.simulationCandles.length - 1].close;
+        const rangeSpan = simDossier
+          ? Math.max(simDossier.metrics.rangeHigh - simDossier.metrics.rangeLow, lastC * 0.002)
+          : lastC * 0.004;
+        const dir = simDossier?.bias === 'BULLISH' ? 'BULLISH' : 'BEARISH';
+        const sl = dir === 'BULLISH' ? lastC - rangeSpan * 0.25 : lastC + rangeSpan * 0.25;
+        const tp = dir === 'BULLISH' ? lastC + rangeSpan * 0.5 : lastC - rangeSpan * 0.5;
+        dayTraderPrecheckPrompt = evaluateUnifiedDayTraderSuite({
+          candles: fullMtf.simulationCandles,
+          symbol,
+          timeframe: fullMtf.simulationTimeframe,
+          direction: dir,
+          entry: lastC,
+          stopLoss: Number(sl.toFixed(fullMtf.precision)),
+          takeProfit: Number(tp.toFixed(fullMtf.precision)),
+          accountBudgetUsd: Number.isFinite(accountBudgetUsd) ? accountBudgetUsd : 5000,
+          maxRiskPct: readState().maxRiskPct,
+          precision: fullMtf.precision,
+        }).promptDigest;
+      }
+
       const analysis = await analyzeChartStackWithGemini({
         symbol,
-        correlatedSymbol: req.body?.correlatedSymbol ? String(req.body.correlatedSymbol) : undefined,
-        tradingViewInterval: req.body?.tradingViewInterval ? String(req.body.tradingViewInterval) : undefined,
+        correlatedSymbol,
+        tradingViewInterval,
         nyTime: ny.nyTime,
         killzone: ny.killzone,
         frames,
@@ -660,13 +758,158 @@ async function startServer() {
         anchorLow: req.body?.anchorLow !== undefined && req.body?.anchorLow !== '' ? Number(req.body.anchorLow) : undefined,
         notes: req.body?.notes ? String(req.body.notes) : undefined,
         chartStateSummary: req.body?.chartStateSummary ? String(req.body.chartStateSummary) : undefined,
+        assetDossierContext,
+        ipdaTimeSummary,
+        ipdaLookbackSummary,
+        fullMtfTelemetrySummary: fullMtf?.summaryText,
+        dayTraderRiskSummary: dayTraderPrecheckPrompt,
       });
 
-      appendCommand('JARVIS', `Completed 10-section Master Standard Analysis for ${symbol} (${frames.length} frames).`);
-      res.json({ ok: true, analysis, ny });
+      const recorded = recordAssetAnalysis({
+        symbol,
+        sourceKind: '10_SECTION_MASTER',
+        timeframesCaptured: frames.map((f: { timeframe?: string }) => String(f.timeframe ?? 'Chart')),
+        rawAnalysis: analysis,
+        lastKnownPrice: liveSnap?.primary?.metrics?.lastClose ?? fullMtf?.simulationCandles.slice(-1)[0]?.close ?? null,
+        fallbackEquilibrium:
+          fullMtf?.ipdaLookback?.activeEquilibrium50 ??
+          liveSnap?.ipdaLookback?.activeEquilibrium50 ??
+          liveSnap?.primary?.metrics?.equilibrium50,
+      });
+
+      // Validate the parsed Section 10 plan through Day-Trader-Skill Monte Carlo & Risk Gate
+      const parsedPlan = parseMasterAnalysisLevels(analysis);
+      let dayTraderValidation = null;
+      if (
+        fullMtf?.simulationCandles &&
+        fullMtf.simulationCandles.length >= 12 &&
+        parsedPlan.entryPrice !== null &&
+        parsedPlan.stopLoss !== null &&
+        (parsedPlan.tp2 ?? parsedPlan.tp1) !== null &&
+        parsedPlan.bias !== 'NEUTRAL'
+      ) {
+        dayTraderValidation = evaluateUnifiedDayTraderSuite({
+          candles: fullMtf.simulationCandles,
+          symbol,
+          timeframe: fullMtf.simulationTimeframe,
+          direction: parsedPlan.bias,
+          entry: parsedPlan.entryPrice,
+          stopLoss: parsedPlan.stopLoss,
+          takeProfit: (parsedPlan.tp2 ?? parsedPlan.tp1)!,
+          accountBudgetUsd: Number.isFinite(accountBudgetUsd) ? accountBudgetUsd : 5000,
+          maxRiskPct: readState().maxRiskPct,
+          precision: fullMtf.precision,
+        });
+      }
+
+      appendCommand('JARVIS', `Completed 10-Section + 9.5 Master Standard Analysis for ${recorded.dossier.symbol} (${frames.length} frames) -> Asset Dossier updated.`);
+      res.json({
+        ok: true,
+        analysis,
+        ny,
+        dossier: recorded.dossier,
+        recordedAnalysis: recorded.record,
+        dayTraderValidation,
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Chart analysis failed.';
       res.status(502).json({ ok: false, error: msg });
+    }
+  });
+
+  // jakeschincariol/day-trader-skill Endpoints
+  app.get('/api/ict/day-trader-skill/status', async (_req, res) => {
+    try {
+      const status = await getDayTraderSkillStatus();
+      res.json({ ok: true, status });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Status check failed.' });
+    }
+  });
+
+  app.post('/api/ict/day-trader-skill/simulate', async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? 'CAPITALCOM:US100');
+      const tf = String(req.body?.timeframe ?? '5M');
+      const direction = String(req.body?.direction ?? 'BEARISH').toUpperCase() === 'BULLISH' ? 'BULLISH' : 'BEARISH';
+      const entry = Number(req.body?.entry);
+      const stopLoss = Number(req.body?.stopLoss);
+      const takeProfit = Number(req.body?.takeProfit);
+      const accountBudgetUsd = Number(req.body?.accountBudgetUsd ?? 5000);
+      const maxRiskPct = Math.min(1.0, Math.max(0.1, Number(req.body?.maxRiskPct ?? readState().maxRiskPct)));
+      const replays = Math.min(10000, Math.max(250, Number(req.body?.replays ?? 2000)));
+
+      if (!Number.isFinite(entry) || !Number.isFinite(stopLoss) || !Number.isFinite(takeProfit)) {
+        res.status(400).json({ ok: false, error: 'Valid numeric entry, stopLoss, and takeProfit are required.' });
+        return;
+      }
+
+      let candles: Candle[] = Array.isArray(req.body?.candles) ? (req.body.candles as Candle[]) : [];
+      let precision = Number(req.body?.precision ?? 2);
+      if (candles.length < 10) {
+        const live = await fetchLiveOhlcvCandles(symbol, tf);
+        if (live.ok && live.candles.length >= 10) {
+          candles = live.candles;
+          precision = live.precision;
+        }
+      }
+
+      const suite = evaluateUnifiedDayTraderSuite({
+        candles,
+        symbol,
+        timeframe: tf,
+        direction,
+        entry,
+        stopLoss,
+        takeProfit,
+        accountBudgetUsd,
+        maxRiskPct,
+        replays,
+        precision,
+      });
+
+      const pythonCheck = await runPythonBudgetAndRiskCheck({
+        ticker: symbol,
+        entry,
+        stopLoss,
+        takeProfit,
+        accountBudgetUsd,
+        maxLossPerTradeUsd: Number(((accountBudgetUsd * maxRiskPct) / 100).toFixed(2)),
+      }).catch(() => null);
+
+      res.json({
+        ok: true,
+        ...suite,
+        pythonEquityCheck: pythonCheck?.ok ? pythonCheck : null,
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Simulation failed.' });
+    }
+  });
+
+  app.post('/api/ict/day-trader-skill/research', async (req, res) => {
+    try {
+      const action = String(req.body?.action ?? 'news');
+      const ticker = String(req.body?.ticker ?? 'NVDA');
+      const member = String(req.body?.member ?? 'pelosi');
+
+      if (action === 'facts') {
+        const out = await runDayTraderFactsCli(ticker);
+        res.json(out);
+        return;
+      }
+      if (action === 'ptr') {
+        const out = await runDayTraderCongressPtrCli(member);
+        res.json(out);
+        return;
+      }
+      const tickers = Array.isArray(req.body?.tickers)
+        ? req.body.tickers.map(String)
+        : ticker.split(/[,\s]+/).filter(Boolean);
+      const out = await runDayTraderNewsCli(tickers);
+      res.json(out);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Research lookup failed.' });
     }
   });
 
@@ -696,10 +939,17 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'userMessage is required.' });
         return;
       }
+      const correlatedSymbol = req.body?.correlatedSymbol ? String(req.body.correlatedSymbol) : undefined;
       const ny = getNyKillzoneStatus();
+      const liveSnap = await fetchLiveMtfPairSnapshot(symbol, activeTimeframe, correlatedSymbol).catch(() => null);
+      const assetDossierContext = formatAssetDossierForPrompt(symbol);
+      const ipdaTimeSummary = liveSnap?.ipdaTime ? formatIpdaTimeSummary(liveSnap.ipdaTime) : undefined;
+      const ipdaLookbackSummary = formatIpdaLookbackSummary(liveSnap?.ipdaLookback);
+      const activeDossierLine = liveSnap?.primary?.ictDossier?.summaryLine;
+
       const reply = await runIctCopilotTurnWithGemini({
         symbol,
-        correlatedSymbol: req.body?.correlatedSymbol ? String(req.body.correlatedSymbol) : undefined,
+        correlatedSymbol,
         activeTimeframe,
         capturedTimeframes: Array.isArray(req.body?.capturedTimeframes) ? req.body.capturedTimeframes.map(String) : [],
         nyTime: ny.nyTime,
@@ -708,11 +958,15 @@ async function startServer() {
         history: Array.isArray(req.body?.history) ? req.body.history : [],
         activeFrame: req.body?.activeFrame?.dataBase64 ? req.body.activeFrame : undefined,
         liveMetricsSummary: req.body?.liveMetricsSummary ? String(req.body.liveMetricsSummary) : undefined,
+        assetDossierContext,
+        ipdaTimeSummary,
+        ipdaLookbackSummary,
+        fullMtfTelemetrySummary: activeDossierLine,
       });
 
       appendCommand('USER', `[ICT Co-Pilot ${symbol} ${activeTimeframe}] ${userMessage}`);
       const updated = appendCommand('JARVIS', reply);
-      res.json({ ok: true, reply, ny, state: updated });
+      res.json({ ok: true, reply, ny, state: updated, dossier: getAssetDossier(symbol) });
     } catch (err) {
       res.status(502).json({
         ok: false,
@@ -721,14 +975,114 @@ async function startServer() {
     }
   });
 
-  // Continuous Learning Journal Routes
+  // Persistent Per-Asset IPDA Memory Dossier & Outcome Learning Routes
+  app.get('/api/ict/asset-ledger', async (req, res) => {
+    try {
+      const symbol = typeof req.query.symbol === 'string' && req.query.symbol.trim() ? req.query.symbol.trim() : null;
+      const summaries = listAssetDossierSummaries();
+      const dossiers = listAssetDossiers();
+      const activeDossier = symbol ? getAssetDossier(symbol) : null;
+      res.json({
+        ok: true,
+        summaries,
+        dossiers,
+        dossier: activeDossier,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load IPDA asset ledger.',
+      });
+    }
+  });
+
+  app.post('/api/ict/asset-ledger/log-thesis', async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? '').trim();
+      if (!symbol) {
+        res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        return;
+      }
+
+      const rawText = String(req.body?.rawAnalysis ?? req.body?.narrativeSummary ?? '').trim() || `Manual IPDA thesis for ${symbol}`;
+      const recorded = recordAssetAnalysis({
+        symbol,
+        sourceKind: (String(req.body?.sourceKind ?? 'MANUAL_THESIS') as '10_SECTION_MASTER' | 'QUANT_ENGINE' | 'COPILOT_THESIS' | 'MANUAL_THESIS'),
+        timeframesCaptured: Array.isArray(req.body?.timeframesCaptured)
+          ? req.body.timeframesCaptured.map(String)
+          : ['5M'],
+        rawAnalysis: rawText,
+        scenario: req.body?.scenario ? String(req.body.scenario) : undefined,
+        bias: req.body?.bias ? (String(req.body.bias).toUpperCase() as 'BULLISH' | 'BEARISH' | 'NEUTRAL') : undefined,
+        ipdaPhase: req.body?.ipdaPhase ? String(req.body.ipdaPhase) : undefined,
+        poiZone: req.body?.poiZone ? String(req.body.poiZone) : undefined,
+        entryPrice: req.body?.entryPrice !== undefined && req.body?.entryPrice !== '' && req.body?.entryPrice !== null ? Number(req.body.entryPrice) : undefined,
+        stopLoss: req.body?.stopLoss !== undefined && req.body?.stopLoss !== '' && req.body?.stopLoss !== null ? Number(req.body.stopLoss) : undefined,
+        tp1: req.body?.tp1 !== undefined && req.body?.tp1 !== '' && req.body?.tp1 !== null ? Number(req.body.tp1) : undefined,
+        tp2: req.body?.tp2 !== undefined && req.body?.tp2 !== '' && req.body?.tp2 !== null ? Number(req.body.tp2) : undefined,
+        tp3: req.body?.tp3 !== undefined && req.body?.tp3 !== '' && req.body?.tp3 !== null ? Number(req.body.tp3) : undefined,
+        confluenceScore: req.body?.confluenceScore !== undefined ? Number(req.body.confluenceScore) : undefined,
+        invalidationRule: req.body?.invalidationRule ? String(req.body.invalidationRule) : undefined,
+        narrativeSummary: req.body?.narrativeSummary ? String(req.body.narrativeSummary) : undefined,
+        lastKnownPrice: req.body?.lastKnownPrice !== undefined ? Number(req.body.lastKnownPrice) : undefined,
+      });
+
+      appendCommand('JARVIS', `Logged IPDA thesis to ${recorded.dossier.symbol} Asset Dossier (Entry ${recorded.record.entryPrice ?? 'n/a'} / SL ${recorded.record.stopLoss ?? 'n/a'}).`);
+      res.json({
+        ok: true,
+        dossier: recorded.dossier,
+        record: recorded.record,
+        summaries: listAssetDossierSummaries(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to log asset thesis.',
+      });
+    }
+  });
+
+  app.post('/api/ict/asset-ledger/verify', async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? '').trim();
+      if (!symbol) {
+        res.status(400).json({ ok: false, error: 'Symbol is required.' });
+        return;
+      }
+      const result = await verifyAssetWithLiveMarket(symbol, {
+        auditLatestWithGemini: req.body?.auditLatestWithGemini !== false,
+      });
+      res.json({
+        ...result,
+        summaries: listAssetDossierSummaries(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to verify asset outcomes.',
+      });
+    }
+  });
+
+  app.delete('/api/ict/asset-ledger/:symbol/:id', (req, res) => {
+    const symbol = decodeURIComponent(String(req.params.symbol ?? ''));
+    const id = String(req.params.id ?? '');
+    const dossier = deleteAssetAnalysis(symbol, id);
+    res.json({
+      ok: Boolean(dossier),
+      dossier,
+      summaries: listAssetDossierSummaries(),
+    });
+  });
+
+  // Continuous Learning Journal Routes (Scoped to Active Workspace)
   app.get('/api/journal', (_req, res) => {
-    const journal = readJournal();
+    const ws = getActiveWorkspace();
     res.json({
       ok: true,
-      trades: journal.trades,
-      ruleWeights: journal.ruleWeights,
-      stats: computeJournalStats(journal.trades),
+      trades: ws.trades,
+      ruleWeights: ws.ruleWeights,
+      stats: computeJournalStats(ws.trades),
     });
   });
 
@@ -740,7 +1094,7 @@ async function startServer() {
         return;
       }
 
-      const { trade, journal } = addTradeRecord({
+      const result = addTradeToActiveWorkspace({
         symbol,
         sessionKillzone: String(req.body?.sessionKillzone ?? 'NY AM (08:30–11:00 NY)'),
         htfBias: String(req.body?.htfBias ?? 'BEARISH').toUpperCase() === 'BULLISH' ? 'BULLISH' : 'BEARISH',
@@ -763,13 +1117,13 @@ async function startServer() {
         notes: String(req.body?.notes ?? ''),
       });
 
-      appendCommand('JARVIS', `Logged ${trade.symbol} (${trade.rMultiple}R) -> ${trade.quadrant}`);
+      appendCommand('JARVIS', `Logged ${result.trade.symbol} (${result.trade.rMultiple}R) -> ${result.trade.quadrant}`);
       res.json({
         ok: true,
-        trade,
-        trades: journal.trades,
-        ruleWeights: journal.ruleWeights,
-        stats: computeJournalStats(journal.trades),
+        trade: result.trade,
+        trades: result.trades,
+        ruleWeights: result.ruleWeights,
+        stats: result.stats,
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to log trade.' });
@@ -783,7 +1137,7 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'ruleKey is required.' });
         return;
       }
-      const result = applyOrGateRuleWeight({
+      const result = applyRuleWeightToActiveWorkspace({
         ruleKey,
         proposedDelta: Number(req.body?.proposedDelta ?? 0),
         evidenceSampleCount: Number(req.body?.evidenceSampleCount ?? 0),
@@ -793,11 +1147,395 @@ async function startServer() {
       res.json({
         ok: true,
         updatedRule: result.updatedRule,
-        ruleWeights: result.journal.ruleWeights,
+        ruleWeights: result.ruleWeights,
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Weight proposal failed.' });
     }
+  });
+
+  // Multi-Account Isolated Workspaces
+  app.get('/api/workspaces', (_req, res) => {
+    const summary = listWorkspacesSummary();
+    res.json({
+      ok: true,
+      ...summary,
+      capitalMetrics: computeWorkspaceCapitalMetrics(summary.activeWorkspace),
+      brokerEnvStatus: getBrokerAdapterEnvStatus(),
+    });
+  });
+
+  app.post('/api/workspaces/switch', (req, res) => {
+    try {
+      const workspaceId = String(req.body?.workspaceId ?? '').trim();
+      const activeWorkspace = switchActiveWorkspace(workspaceId);
+      const summary = listWorkspacesSummary();
+      appendCommand('SYSTEM', `Switched active workspace to ${activeWorkspace.name} ($${activeWorkspace.startingCapitalUsd.toLocaleString()}).`);
+      res.json({
+        ok: true,
+        activeWorkspace,
+        workspaces: summary.workspaces,
+        capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+        trades: activeWorkspace.trades,
+        ruleWeights: activeWorkspace.ruleWeights,
+        stats: computeJournalStats(activeWorkspace.trades),
+      });
+    } catch (err) {
+      res.status(404).json({ ok: false, error: err instanceof Error ? err.message : 'Workspace switch failed.' });
+    }
+  });
+
+  app.post('/api/workspaces/create', (req, res) => {
+    try {
+      const activeWorkspace = createWorkspaceAccount({
+        name: String(req.body?.name ?? ''),
+        accountLabel: req.body?.accountLabel ? String(req.body.accountLabel) : undefined,
+        focusAsset: req.body?.focusAsset ? String(req.body.focusAsset) : undefined,
+        startingCapitalUsd: Number(req.body?.startingCapitalUsd ?? 50_000),
+        maxRiskPct: Number(req.body?.maxRiskPct ?? 1.0),
+      });
+      const summary = listWorkspacesSummary();
+      appendCommand('SYSTEM', `Created workspace ${activeWorkspace.name} ($${activeWorkspace.startingCapitalUsd.toLocaleString()} | Max ${activeWorkspace.maxRiskPct}% risk).`);
+      res.json({
+        ok: true,
+        activeWorkspace,
+        workspaces: summary.workspaces,
+        capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+        trades: activeWorkspace.trades,
+        ruleWeights: activeWorkspace.ruleWeights,
+        stats: computeJournalStats(activeWorkspace.trades),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Workspace creation failed.' });
+    }
+  });
+
+  // Guided 4-Step Pre-Killzone Readiness Accordion
+  app.post('/api/readiness', (req, res) => {
+    try {
+      const activeWorkspace = updateWorkspaceReadinessStep({
+        stepId: req.body?.stepId as ReadinessStepState['id'] | undefined,
+        checked: typeof req.body?.checked === 'boolean' ? req.body.checked : undefined,
+        autoVerifyAll: Boolean(req.body?.autoVerifyAll),
+      });
+      res.json({ ok: true, activeWorkspace });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to update readiness step.' });
+    }
+  });
+
+  // Non-Custodial Broker Permissions & Kill-Switch Card
+  app.get('/api/broker-guard', (_req, res) => {
+    const activeWorkspace = getActiveWorkspace();
+    res.json({
+      ok: true,
+      brokerGuard: activeWorkspace.brokerGuard,
+      brokerEnvStatus: getBrokerAdapterEnvStatus(),
+      agentArmed: activeWorkspace.agentArmed,
+    });
+  });
+
+  app.post('/api/broker-guard', (req, res) => {
+    try {
+      const activeWorkspace = updateWorkspaceBrokerGuard({
+        adapter: req.body?.adapter as BrokerAdapterId | undefined,
+        orderRoutingEnabled:
+          typeof req.body?.orderRoutingEnabled === 'boolean' ? req.body.orderRoutingEnabled : undefined,
+        maxRiskPct: req.body?.maxRiskPct !== undefined ? Number(req.body.maxRiskPct) : undefined,
+        lockToPaperOnly: Boolean(req.body?.lockToPaperOnly),
+      });
+      if (req.body?.lockToPaperOnly) {
+        appendCommand('SYSTEM', `Execution Kill Switch triggered in ${activeWorkspace.name}: locked strictly to Paper-Only mode.`);
+      }
+      res.json({
+        ok: true,
+        activeWorkspace,
+        brokerGuard: activeWorkspace.brokerGuard,
+        brokerEnvStatus: getBrokerAdapterEnvStatus(),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Broker guard update failed.' });
+    }
+  });
+
+  // Multi-Asset Network Pulse Killzone Scanner (01 / SCAN)
+  app.get('/api/scanner', async (req, res) => {
+    const hub = readAutonomousHubState();
+    const force = req.query.refresh === '1';
+    const tf = typeof req.query.timeframe === 'string' ? req.query.timeframe : '15M';
+    if (!force && hub.lastScannerResult && hub.lastScannerResult.timeframe.toUpperCase() === tf.toUpperCase()) {
+      res.json({ ok: true, ...hub.lastScannerResult });
+      return;
+    }
+    try {
+      const scan = await runLiveWatchlistScan(tf);
+      res.json(scan);
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Watchlist scan failed.' });
+    }
+  });
+
+  app.post('/api/scanner/run', async (req, res) => {
+    try {
+      const tf = String(req.body?.timeframe ?? '15M');
+      const scan = await runLiveWatchlistScan(tf);
+      res.json(scan);
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Watchlist scan failed.' });
+    }
+  });
+
+  // Live Paper Positions, Open Risk Allocation & Cooldown Controls (03 / ROTATE)
+  app.get('/api/paper-desk', (_req, res) => {
+    const ws = getActiveWorkspace();
+    const hub = readAutonomousHubState();
+    res.json({
+      ok: true,
+      activeWorkspace: ws,
+      capitalMetrics: computeWorkspaceCapitalMetrics(ws),
+      autonomousHub: {
+        continuousLoopEnabled: hub.continuousLoopEnabled,
+        cycleCount: hub.cycleCount,
+        lastCycleUtc: hub.lastCycleUtc,
+        autonomousFeedLog: hub.autonomousFeedLog,
+      },
+    });
+  });
+
+  app.post('/api/paper-desk/open', (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? '').trim();
+      const side = String(req.body?.side ?? 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+      const { position, workspace } = openPaperPositionInWorkspace({
+        symbol,
+        side,
+        entryPrice: Number(req.body?.entryPrice),
+        stopLoss: Number(req.body?.stopLoss),
+        tp1: Number(req.body?.tp1),
+        tp2: Number(req.body?.tp2),
+        tp3: req.body?.tp3 !== undefined ? Number(req.body.tp3) : undefined,
+        riskPct: req.body?.riskPct !== undefined ? Number(req.body.riskPct) : undefined,
+        confluenceScore: req.body?.confluenceScore !== undefined ? Number(req.body.confluenceScore) : 8,
+        source: (req.body?.source ?? 'MANUAL') as 'AUTONOMOUS_BOSS' | 'SCANNER_SIGNAL' | 'ICT_10_SECTION' | 'MANUAL',
+        killzone: req.body?.killzone ? String(req.body.killzone) : undefined,
+        rationale: req.body?.rationale ? String(req.body.rationale) : undefined,
+      });
+
+      appendCommand('JARVIS', `Opened Paper ${side} ${position.symbol} @ ${position.entryPrice} (SL ${position.stopLoss} | Risk ${position.riskPct}%).`);
+      void sendTelegramAlert({
+        category: 'entryTriggers',
+        title: `Paper Trade Opened: ${side} ${position.symbol}`,
+        lines: [
+          `Entry: ${position.entryPrice} | SL: ${position.stopLoss}`,
+          `TP1 (-1.0 SD): ${position.tp1} | TP2 (-2.0 SD): ${position.tp2}`,
+          `Risk: ${position.riskPct.toFixed(2)}% ($${position.riskUsd})`,
+        ],
+      });
+
+      res.json({
+        ok: true,
+        position,
+        activeWorkspace: workspace,
+        capitalMetrics: computeWorkspaceCapitalMetrics(workspace),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to open paper position.' });
+    }
+  });
+
+  app.post('/api/paper-desk/close', (req, res) => {
+    try {
+      const positionId = String(req.body?.positionId ?? '').trim();
+      const exitPrice = req.body?.exitPrice !== undefined ? Number(req.body.exitPrice) : undefined;
+      const reason = req.body?.reason ? String(req.body.reason) : 'Manual Operator Close';
+      const result = closePaperPositionManually(positionId, exitPrice, reason);
+
+      appendCommand('JARVIS', `Closed Paper ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R) -> synced to Journal.`);
+      void sendTelegramAlert({
+        category: 'tpSlHits',
+        title: `Paper Trade Closed: ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R)`,
+        lines: [
+          `Reason: ${reason}`,
+          `Exit: ${result.closedTrade.actualExit} | Net: $${result.closedPosition.realizedUsd ?? 0}`,
+        ],
+      });
+
+      res.json({
+        ok: true,
+        activeWorkspace: result.workspace,
+        capitalMetrics: computeWorkspaceCapitalMetrics(result.workspace),
+        trades: result.workspace.trades,
+        ruleWeights: result.workspace.ruleWeights,
+        stats: computeJournalStats(result.workspace.trades),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to close paper position.' });
+    }
+  });
+
+  app.post('/api/paper-desk/sync-live', async (_req, res) => {
+    try {
+      const ws = getActiveWorkspace();
+      const openSymbols = Array.from(
+        new Set(ws.paperPositions.filter((p) => p.status === 'OPEN').map((p) => p.symbol)),
+      );
+      const pricesBySymbol: Record<string, number> = {};
+      await Promise.all(
+        openSymbols.map(async (sym) => {
+          const feed = await fetchLiveOhlcvCandles(sym, '5M').catch(() => null);
+          if (feed?.ok && feed.metrics) {
+            pricesBySymbol[sym] = feed.metrics.lastClose;
+          }
+        }),
+      );
+      const evalRes = evaluateAllWorkspacesPaperPositions(pricesBySymbol);
+      const updated = getActiveWorkspace();
+      res.json({
+        ok: true,
+        activeWorkspace: updated,
+        capitalMetrics: computeWorkspaceCapitalMetrics(updated),
+        trades: updated.trades,
+        stats: computeJournalStats(updated.trades),
+        ...evalRes,
+      });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Live mark-to-market failed.' });
+    }
+  });
+
+  app.post('/api/paper-desk/agent-control', (req, res) => {
+    try {
+      const activeWorkspace = setWorkspaceAgentPauseOrCooldown({
+        agentArmed: typeof req.body?.agentArmed === 'boolean' ? req.body.agentArmed : undefined,
+        resetCooldown: Boolean(req.body?.resetCooldown),
+      });
+      res.json({
+        ok: true,
+        activeWorkspace,
+        capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+      });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Agent control failed.' });
+    }
+  });
+
+  // Backtesting & Autonomous AI Self-Training Hub
+  app.get('/api/backtest/state', (_req, res) => {
+    const hub = readAutonomousHubState();
+    const ws = getActiveWorkspace();
+    res.json({
+      ok: true,
+      latestBacktest: hub.latestBacktest,
+      epochHistory: hub.epochHistory,
+      continuousLoopEnabled: hub.continuousLoopEnabled,
+      cycleCount: hub.cycleCount,
+      lastCycleUtc: hub.lastCycleUtc,
+      autonomousFeedLog: hub.autonomousFeedLog,
+      ruleWeights: ws.ruleWeights,
+    });
+  });
+
+  app.post('/api/backtest/run', async (req, res) => {
+    try {
+      const result = await runHistoricalBacktestRequest({
+        symbol: String(req.body?.symbol ?? 'CAPITALCOM:US100'),
+        timeframe: String(req.body?.timeframe ?? '15M'),
+        barsCount: Number(req.body?.barsCount ?? 600),
+        minConfluence: Number(req.body?.minConfluence ?? 7),
+        moveSlToBeAtTp1: req.body?.moveSlToBeAtTp1 !== false,
+        killzoneFilter: req.body?.killzoneFilter === 'KILLZONES_ONLY' ? 'KILLZONES_ONLY' : 'ALL',
+        sdTargetLevel:
+          req.body?.sdTargetLevel === '-1.0' || req.body?.sdTargetLevel === '-2.5'
+            ? req.body.sdTargetLevel
+            : '-2.0',
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Historical backtest failed.' });
+    }
+  });
+
+  app.post('/api/backtest/train-epoch', async (req, res) => {
+    try {
+      const epoch = await runAutonomousTrainingEpochNow({
+        symbols: Array.isArray(req.body?.symbols) ? req.body.symbols.map(String) : undefined,
+        timeframe: req.body?.timeframe ? String(req.body.timeframe) : '15M',
+        barsPerAsset: req.body?.barsPerAsset ? Number(req.body.barsPerAsset) : 500,
+      });
+      const ws = getActiveWorkspace();
+      const hub = readAutonomousHubState();
+      res.json({
+        ok: true,
+        epoch,
+        epochHistory: hub.epochHistory,
+        ruleWeights: ws.ruleWeights,
+        autonomousFeedLog: hub.autonomousFeedLog,
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'Self-training epoch failed.' });
+    }
+  });
+
+  app.post('/api/autonomous/cycle', async (req, res) => {
+    try {
+      if (typeof req.body?.continuousLoopEnabled === 'boolean') {
+        setContinuousLoopEnabled(req.body.continuousLoopEnabled);
+      }
+      if (req.body?.toggleOnly) {
+        const hub = readAutonomousHubState();
+        res.json({ ok: true, hub });
+        return;
+      }
+      const outcome = await runAutonomousCycleNow();
+      const ws = getActiveWorkspace();
+      res.json({
+        ok: true,
+        ...outcome,
+        activeWorkspace: ws,
+        capitalMetrics: computeWorkspaceCapitalMetrics(ws),
+        trades: ws.trades,
+        stats: computeJournalStats(ws.trades),
+      });
+    } catch (err) {
+      res.status(502).json({ ok: false, error: err instanceof Error ? err.message : 'Autonomous cycle failed.' });
+    }
+  });
+
+  // Telegram Bot Alert Configuration & Dispatch
+  app.get('/api/telegram/config', (_req, res) => {
+    res.json({ ok: true, telegram: getPublicTelegramStatus() });
+  });
+
+  app.post('/api/telegram/config', (req, res) => {
+    try {
+      const telegram = updateTelegramConfig({
+        botToken: typeof req.body?.botToken === 'string' ? req.body.botToken : undefined,
+        clearStoredToken: Boolean(req.body?.clearStoredToken),
+        chatId: typeof req.body?.chatId === 'string' ? req.body.chatId : undefined,
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+        toggles: req.body?.toggles as Partial<TelegramAlertToggles> | undefined,
+      });
+      res.json({ ok: true, telegram });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to update Telegram config.' });
+    }
+  });
+
+  app.post('/api/telegram/test', async (_req, res) => {
+    const ny = getNyKillzoneStatus();
+    const result = await sendTelegramAlert({
+      category: 'test',
+      title: 'JARVIS Command Center Test Ping',
+      lines: [
+        `NY Time: ${ny.nyTime} | Session: ${ny.killzone}`,
+        `Active Workspace: ${getActiveWorkspace().name}`,
+        'Telegram alert webhook verified.',
+      ],
+    });
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      telegram: getPublicTelegramStatus(),
+    });
   });
 
   // Voice Text-to-Speech (on-demand reply narration)

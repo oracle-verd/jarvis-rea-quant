@@ -6,6 +6,7 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Loader2,
   Radio,
   RefreshCw,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import {
   TvTimeframeOption,
 } from '../lib/ictDexter';
 import { LiveMtfPairResponse, renderLiveFeedChartImage } from '../lib/liveChartRenderer';
+import { ThemeMode } from './types';
 
 export interface CapturedChartFrame {
   timeframe: string;
@@ -43,6 +45,15 @@ interface TradingViewChartPanelProps {
   onToggleLiveFeedVision: (next: boolean) => void;
   onFrameCaptured: (frame: CapturedChartFrame) => void;
   onFeedSnapshotUpdated?: (snapshot: LiveMtfPairResponse) => void;
+  externalSnapshot?: LiveMtfPairResponse | null;
+  onChartIframeLoaded?: (info: {
+    symbol: string;
+    tvInterval: string;
+    slotName: string;
+    embedUrl: string;
+  }) => void;
+  onRegisterPixelCapturer?: (fn: ((tfSlot: string) => boolean) | null) => void;
+  themeMode?: ThemeMode;
   voiceStatus: VoiceStatus;
   onSendLiveVisionFrame?: (
     dataBase64: string,
@@ -80,12 +91,18 @@ export function TradingViewChartPanel({
   onToggleLiveFeedVision,
   onFrameCaptured,
   onFeedSnapshotUpdated,
+  externalSnapshot = null,
+  onChartIframeLoaded,
+  onRegisterPixelCapturer,
+  themeMode = 'dark',
   voiceStatus,
   onSendLiveVisionFrame,
 }: TradingViewChartPanelProps) {
   const [tickerInput, setTickerInput] = useState(symbol);
   const [smtInput, setSmtInput] = useState(correlatedSymbol);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [primaryChartLoading, setPrimaryChartLoading] = useState(true);
+  const [smtChartLoading, setSmtChartLoading] = useState(false);
 
   // Feed-based vision state (works inside any iframe, zero permissions-policy restrictions)
   const [feedCapturing, setFeedCapturing] = useState(false);
@@ -100,6 +117,7 @@ export function TradingViewChartPanel({
   const chartAreaRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const activeSnap = externalSnapshot ?? lastSnapshot;
 
   useEffect(() => {
     setTickerInput(symbol);
@@ -132,23 +150,35 @@ export function TradingViewChartPanel({
     const base = buildTradingViewEmbedUrl({
       symbol,
       interval: activeTf.tvInterval,
-      theme: 'dark',
+      theme: themeMode,
       timezone: 'America/New_York',
       hideSideToolbar: false,
     });
     return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
-  }, [symbol, activeTf.tvInterval, reloadNonce]);
+  }, [symbol, activeTf.tvInterval, themeMode, reloadNonce]);
 
   const smtEmbedUrl = useMemo(() => {
     const base = buildTradingViewEmbedUrl({
       symbol: correlatedSymbol,
       interval: activeTf.tvInterval,
-      theme: 'dark',
+      theme: themeMode,
       timezone: 'America/New_York',
       hideSideToolbar: true,
     });
     return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
-  }, [correlatedSymbol, activeTf.tvInterval, reloadNonce]);
+  }, [correlatedSymbol, activeTf.tvInterval, themeMode, reloadNonce]);
+
+  useEffect(() => {
+    setPrimaryChartLoading(true);
+  }, [primaryEmbedUrl]);
+
+  useEffect(() => {
+    if (showSmtChart) {
+      setSmtChartLoading(true);
+    } else {
+      setSmtChartLoading(false);
+    }
+  }, [smtEmbedUrl, showSmtChart]);
 
   const captureViaLiveFeed = useCallback(
     async (targetTfSlot: string, announceToVoice = false) => {
@@ -309,6 +339,16 @@ export function TradingViewChartPanel({
     ],
   );
 
+  useEffect(() => {
+    if (!onRegisterPixelCapturer) return;
+    if (screenVisionActive) {
+      onRegisterPixelCapturer((tfSlot: string) => captureFromVideoStream(tfSlot, false));
+    } else {
+      onRegisterPixelCapturer(null);
+    }
+    return () => onRegisterPixelCapturer(null);
+  }, [captureFromVideoStream, onRegisterPixelCapturer, screenVisionActive]);
+
   async function handleStartScreenVision() {
     setVisionWarning(null);
     if (!displayCaptureSupported) {
@@ -448,12 +488,27 @@ export function TradingViewChartPanel({
     onCorrelatedSymbolChange(normalizeTradingViewSymbol(smtInput));
   }
 
+  function handleReloadChart() {
+    setReloadNonce((n) => n + 1);
+    if (liveFeedVisionEnabled) {
+      void captureViaLiveFeed(activeTf.slotName, false);
+    }
+  }
+
+  function handleToggleVisionButton() {
+    const next = !liveFeedVisionEnabled;
+    onToggleLiveFeedVision(next);
+    if (next) {
+      void captureViaLiveFeed(activeTf.slotName, false);
+    }
+  }
+
   return (
-    <section className="rounded-lg bg-[#0d1421] border border-cyan-500/25 overflow-hidden">
+    <section className="ac-surface rounded-2xl overflow-hidden">
       {/* Top Toolbar: TradingView Ticker + Quick Presets + SMT Toggle */}
-      <div className="px-4 py-3 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-4 py-3 border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs font-semibold uppercase tracking-wider text-cyan-300 font-mono">
+          <span className="text-xs font-semibold uppercase tracking-wider text-[#2A8556] dark:text-[#5DBE8A] font-mono">
             TradingView Live Desk
           </span>
 
@@ -466,12 +521,12 @@ export function TradingViewChartPanel({
               type="text"
               value={tickerInput}
               onChange={(e) => setTickerInput(e.target.value)}
-              placeholder="CAPITALCOM:US100 or FX:EURUSD"
-              className="w-44 bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+              placeholder="V75, CAPITALCOM:US100, FX:EURUSD"
+              className="w-44 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             />
             <button
               type="submit"
-              className="px-2.5 py-1 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 cursor-pointer"
+              className="ac-primary-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
             >
               Load Chart
             </button>
@@ -485,10 +540,10 @@ export function TradingViewChartPanel({
                   key={preset.symbol}
                   type="button"
                   onClick={() => handleSelectPreset(preset.symbol)}
-                  className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer transition-colors ${
+                  className={`px-2 py-1 rounded-lg text-[11px] font-mono border cursor-pointer transition-colors ${
                     active
-                      ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/50'
-                      : 'bg-[#070b12] text-slate-400 border-slate-800 hover:text-slate-200 hover:border-slate-700'
+                      ? 'bg-[#1C211E] text-white border-[#1C211E] dark:bg-[#2C322E] dark:text-[#E8ECE9] dark:border-[#5DBE8A]/45'
+                      : 'ac-glass-btn text-[#646D67] dark:text-[#8E9892]'
                   }`}
                 >
                   {preset.label}
@@ -502,10 +557,10 @@ export function TradingViewChartPanel({
           <button
             type="button"
             onClick={() => onToggleSmtChart(!showSmtChart)}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border cursor-pointer ${
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border cursor-pointer ${
               showSmtChart
-                ? 'bg-amber-500/15 text-amber-200 border-amber-500/45'
-                : 'bg-[#070b12] text-slate-300 border-slate-700 hover:border-slate-600'
+                ? 'bg-amber-500/15 text-amber-700 dark:text-amber-200 border-amber-500/45'
+                : 'ac-glass-btn'
             }`}
           >
             <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
@@ -515,10 +570,13 @@ export function TradingViewChartPanel({
           <button
             type="button"
             aria-label="Reload TradingView chart"
-            onClick={() => setReloadNonce((n) => n + 1)}
-            className="p-1.5 rounded-md bg-[#070b12] border border-slate-700 text-slate-300 hover:text-cyan-200 hover:border-slate-600 cursor-pointer"
+            onClick={handleReloadChart}
+            className="ac-glass-btn p-1.5 rounded-lg cursor-pointer"
           >
-            <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${primaryChartLoading ? 'animate-spin text-[#2A8556] dark:text-[#5DBE8A]' : ''}`}
+              aria-hidden="true"
+            />
           </button>
 
           <a
@@ -527,7 +585,7 @@ export function TradingViewChartPanel({
             )}`}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono bg-[#070b12] border border-slate-700 text-slate-300 hover:text-cyan-200 hover:border-cyan-500/40"
+            className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-mono"
           >
             TV Full
             <ExternalLink className="w-3 h-3" aria-hidden="true" />
@@ -536,9 +594,9 @@ export function TradingViewChartPanel({
       </div>
 
       {/* Timeframe Strip + Zero-Permission In-App Live Feed Vision Controls */}
-      <div className="px-4 py-2.5 bg-[#0a101b] border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-4 py-2.5 bg-[#F0F3F1]/80 dark:bg-[#101613] border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Chart Timeframes">
-          <span className="text-[11px] font-mono text-slate-400 mr-1.5">TF:</span>
+          <span className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mr-1.5">TF:</span>
           {TV_TIMEFRAMES.map((tf) => {
             const isCurrent = activeTf.tvInterval === tf.tvInterval;
             return (
@@ -547,10 +605,10 @@ export function TradingViewChartPanel({
                 type="button"
                 aria-pressed={isCurrent}
                 onClick={() => handleTimeframeClick(tf)}
-                className={`px-2.5 py-1 rounded text-xs font-mono border cursor-pointer transition-colors ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-mono border cursor-pointer transition-colors ${
                   isCurrent
-                    ? 'bg-sky-500/20 text-sky-200 border-sky-400/55 font-semibold'
-                    : 'bg-[#070b12] text-slate-300 border-slate-800 hover:border-slate-600'
+                    ? 'bg-[#1C211E] text-white border-[#1C211E] dark:bg-[#2C322E] dark:text-[#5DBE8A] dark:border-[#5DBE8A]/45 font-semibold'
+                    : 'ac-glass-btn'
                 }`}
               >
                 {tf.slotName}
@@ -562,15 +620,15 @@ export function TradingViewChartPanel({
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => onToggleLiveFeedVision(!liveFeedVisionEnabled)}
-            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium border cursor-pointer ${
+            onClick={handleToggleVisionButton}
+            className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium border cursor-pointer ${
               liveFeedVisionEnabled
-                ? 'bg-emerald-500/20 text-emerald-200 border-emerald-500/50'
-                : 'bg-[#070b12] text-slate-300 border-slate-700 hover:border-slate-600'
+                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-200 border-emerald-500/45'
+                : 'ac-glass-btn'
             }`}
           >
             {liveFeedVisionEnabled ? (
-              <Eye className="w-3.5 h-3.5 text-emerald-300" aria-hidden="true" />
+              <Eye className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
             ) : (
               <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
             )}
@@ -585,7 +643,7 @@ export function TradingViewChartPanel({
                 ? captureFromVideoStream(activeTf.slotName, false)
                 : captureViaLiveFeed(activeTf.slotName, false))
             }
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-50 cursor-pointer"
+            className="ac-primary-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium disabled:opacity-50 cursor-pointer"
           >
             <Camera className="w-3.5 h-3.5" aria-hidden="true" />
             {feedCapturing ? 'Capturing...' : `Capture ${activeTf.slotName} Frame`}
@@ -600,9 +658,9 @@ export function TradingViewChartPanel({
                   ? captureFromVideoStream(activeTf.slotName, true)
                   : captureViaLiveFeed(activeTf.slotName, true))
               }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-sky-500/20 text-sky-200 border border-sky-400/45 hover:bg-sky-500/30 cursor-pointer"
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium text-[#2A8556] dark:text-[#5DBE8A] cursor-pointer"
             >
-              <Radio className="w-3.5 h-3.5 animate-pulse" aria-hidden="true" />
+              <Radio className="w-3.5 h-3.5" aria-hidden="true" />
               Ask JARVIS About {activeTf.slotName}
             </button>
           )}
@@ -612,7 +670,7 @@ export function TradingViewChartPanel({
               <button
                 type="button"
                 onClick={() => void handleStartScreenVision()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono bg-[#070b12] text-slate-300 border border-slate-700 hover:border-cyan-500/40 cursor-pointer"
+                className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-mono cursor-pointer"
               >
                 Tab Pixel Capture
               </button>
@@ -620,7 +678,7 @@ export function TradingViewChartPanel({
               <button
                 type="button"
                 onClick={stopScreenVisionStream}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-mono bg-rose-500/15 text-rose-200 border border-rose-500/40 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-mono bg-rose-500/15 text-rose-700 dark:text-rose-200 border border-rose-500/40 cursor-pointer"
               >
                 Stop Pixel Capture
               </button>
@@ -632,7 +690,7 @@ export function TradingViewChartPanel({
                 href={window.location.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-mono bg-[#070b12] text-slate-300 border border-slate-700 hover:text-cyan-200 hover:border-cyan-500/40"
+                className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-mono"
                 title="Preview iframe blocks raw browser screen/mic APIs; Live Feed Vision works automatically, or open in a standalone tab for mic & screen pixel capture."
               >
                 <ExternalLink className="w-3 h-3" aria-hidden="true" />
@@ -644,9 +702,9 @@ export function TradingViewChartPanel({
           <button
             type="button"
             onClick={() => void handleClipboardButtonPaste()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#070b12] text-slate-200 border border-slate-700 hover:border-slate-500 cursor-pointer"
+            className="ac-glass-btn inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
           >
-            <ClipboardPaste className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+            <ClipboardPaste className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
             Paste
           </button>
         </div>
@@ -654,13 +712,13 @@ export function TradingViewChartPanel({
 
       {/* SMT Correlated Asset Input Bar when split view is active */}
       {showSmtChart && (
-        <div className="px-4 py-2 bg-[#070b12] border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
-          <span className="text-amber-300">
+        <div className="px-4 py-2 bg-[#F7F8F7] dark:bg-[#0B100E] border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+          <span className="text-amber-700 dark:text-amber-300">
             DexterLab SMT Pair: {normalizeTradingViewSymbol(symbol)} vs{' '}
             {normalizeTradingViewSymbol(correlatedSymbol)} ({activeTf.slotName})
           </span>
           <form onSubmit={handleApplySmtSymbol} className="flex items-center gap-1.5">
-            <label htmlFor="smt-symbol-input" className="text-slate-400">
+            <label htmlFor="smt-symbol-input" className="text-[#646D67] dark:text-[#8E9892]">
               Correlated Ticker:
             </label>
             <input
@@ -668,11 +726,11 @@ export function TradingViewChartPanel({
               type="text"
               value={smtInput}
               onChange={(e) => setSmtInput(e.target.value)}
-              className="w-36 bg-[#0d1421] border border-slate-700 rounded px-2 py-1 text-xs text-slate-100"
+              className="w-36 bg-white dark:bg-[#141917] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-xs text-[#161B18] dark:text-[#E8ECE9]"
             />
             <button
               type="submit"
-              className="px-2.5 py-1 rounded bg-amber-500/15 text-amber-200 border border-amber-500/40 hover:bg-amber-500/25 cursor-pointer"
+              className="ac-glass-btn px-2.5 py-1 rounded-lg text-amber-700 dark:text-amber-200 cursor-pointer"
             >
               Pair
             </button>
@@ -686,24 +744,49 @@ export function TradingViewChartPanel({
       <div
         ref={chartAreaRef}
         data-testid="tradingview-chart-container"
-        className={`grid gap-px bg-slate-800 ${showSmtChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}
+        className={`grid gap-px bg-black/10 dark:bg-white/10 ${showSmtChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}
       >
-        <div className="relative bg-[#070b12] h-[440px] lg:h-[490px]">
+        <div className={`relative h-[440px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
+          {primaryChartLoading && (
+            <div
+              data-testid="tv-chart-loading-badge"
+              className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg ac-surface text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              Loading {normalizeTradingViewSymbol(symbol)} ({activeTf.slotName}) chart...
+            </div>
+          )}
           <iframe
             title={`TradingView Chart — ${normalizeTradingViewSymbol(symbol)} (${activeTf.slotName})`}
             data-testid="tradingview-primary-iframe"
             src={primaryEmbedUrl}
+            onLoad={() => {
+              setPrimaryChartLoading(false);
+              onChartIframeLoaded?.({
+                symbol: normalizeTradingViewSymbol(symbol),
+                tvInterval: activeTf.tvInterval,
+                slotName: activeTf.slotName,
+                embedUrl: primaryEmbedUrl,
+              });
+            }}
             className="w-full h-full border-0"
             allow="clipboard-write; fullscreen"
           />
         </div>
 
         {showSmtChart && (
-          <div className="relative bg-[#070b12] h-[440px] lg:h-[490px]">
+          <div className={`relative h-[440px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
+            {smtChartLoading && (
+              <div className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg ac-surface text-xs font-mono text-amber-700 dark:text-amber-200">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500" aria-hidden="true" />
+                Loading SMT {normalizeTradingViewSymbol(correlatedSymbol)}...
+              </div>
+            )}
             <iframe
               title={`TradingView SMT Chart — ${normalizeTradingViewSymbol(correlatedSymbol)} (${activeTf.slotName})`}
               data-testid="tradingview-smt-iframe"
               src={smtEmbedUrl}
+              onLoad={() => setSmtChartLoading(false)}
               className="w-full h-full border-0"
               allow="clipboard-write; fullscreen"
             />
@@ -711,20 +794,33 @@ export function TradingViewChartPanel({
         )}
       </div>
 
-      {/* Live Feed Telemetry & Vision Status Strip */}
-      {(visionStatusNote || visionWarning || lastSnapshot?.primary?.metrics) && (
-        <div className="px-4 py-2 bg-[#070b12] border-t border-slate-800/80 text-xs font-mono flex flex-wrap items-center justify-between gap-2">
+      {/* Live Feed Telemetry & IPDA Status Strip */}
+      {(visionStatusNote || visionWarning || activeSnap?.primary?.metrics || activeSnap?.ipdaTime) && (
+        <div className="px-4 py-2.5 bg-[#F0F3F1]/80 dark:bg-[#101613] border-t border-black/[0.08] dark:border-white/[0.08] text-xs font-mono flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
-            {visionWarning && <div className="text-amber-300">{visionWarning}</div>}
-            {visionStatusNote && <div className="text-emerald-300">{visionStatusNote}</div>}
+            {visionWarning && <div className="text-amber-700 dark:text-amber-300">{visionWarning}</div>}
+            {visionStatusNote && <div className="text-[#2A8556] dark:text-[#5DBE8A]">{visionStatusNote}</div>}
           </div>
-          {lastSnapshot?.primary?.metrics && (
-            <div className="text-slate-400">
-              EQ50: <span className="text-cyan-300">{lastSnapshot.primary.metrics.equilibrium50}</span> · High:{' '}
-              <span className="text-slate-200">{lastSnapshot.primary.metrics.rangeHigh}</span> · Low:{' '}
-              <span className="text-slate-200">{lastSnapshot.primary.metrics.rangeLow}</span>
-            </div>
-          )}
+          <div className="flex flex-wrap items-center gap-3 text-[#646D67] dark:text-[#8E9892]">
+            {activeSnap?.ipdaTime && (
+              <span>
+                IPDA: <span className="text-[#2A8556] dark:text-[#5DBE8A]">{activeSnap.ipdaTime.macroQuarter.split(' ')[0]}</span>
+                {activeSnap.ipdaTime.activeMacroWindow ? ` · ${activeSnap.ipdaTime.activeMacroWindow}` : ''}
+              </span>
+            )}
+            {activeSnap?.ipdaLookback && (
+              <span>
+                20D: <span className="text-amber-700 dark:text-amber-300">{activeSnap.ipdaLookback.activeZone}</span>
+              </span>
+            )}
+            {activeSnap?.primary?.metrics && (
+              <span>
+                EQ50: <span className="text-[#2A8556] dark:text-[#5DBE8A]">{activeSnap.primary.metrics.equilibrium50}</span> · High:{' '}
+                <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.metrics.rangeHigh}</span> · Low:{' '}
+                <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.metrics.rangeLow}</span>
+              </span>
+            )}
+          </div>
         </div>
       )}
     </section>

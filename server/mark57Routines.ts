@@ -6,6 +6,7 @@ import {
   type RoutineRule,
 } from '../src/lib/mark57Protocol.ts';
 import { appendCommand, getDataRoot } from './store.ts';
+import { sendTelegramAlert } from './telegramNotifier.ts';
 
 export interface JarvisRoutine {
   id: string;
@@ -135,6 +136,11 @@ export function evaluateDueRoutines(now: Date = new Date()): JarvisRoutine[] {
     dirty = true;
     fired.push(r);
     appendCommand('SYSTEM', `Routine [${r.name}] triggered: ${r.instruction}`);
+    void sendTelegramAlert({
+      category: 'routineAlerts',
+      title: `Routine Fired: ${r.name}`,
+      lines: [r.instruction, `Schedule: ${r.ruleSummary}`],
+    });
   }
 
   if (dirty) {

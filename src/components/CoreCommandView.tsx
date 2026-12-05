@@ -89,19 +89,24 @@ export function CoreCommandView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5" data-testid="core-command-view">
       {/* Mode Switcher & Accent Theme Selector */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">JARVIS Mark-LVII Neural Orchestrator</h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Real-time voice, holo viseme link, persistent 6-category memory, morluto/rea MCP, and ICT + DexterLab orchestration.
+          <div className="text-[11px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
+            Mark-LVII Neural Command
+          </div>
+          <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#161B18] dark:text-[#E8ECE9] tracking-tight">
+            JARVIS Mark-LVII Neural Orchestrator
+          </h1>
+          <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+            Real-time voice, holo viseme link, persistent memory, morluto/rea MCP, and ICT + DexterLab orchestration.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#0d1421] border border-slate-800">
-            <Palette className="w-3.5 h-3.5 text-slate-400" aria-hidden="true" />
+          <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-full ac-surface-muted">
+            <Palette className="w-3.5 h-3.5 text-[#646D67] dark:text-[#8E9892]" aria-hidden="true" />
             <label htmlFor="mark57-accent-select" className="sr-only">
               HUD Accent Theme
             </label>
@@ -109,26 +114,26 @@ export function CoreCommandView({
               id="mark57-accent-select"
               value={accentId}
               onChange={(e) => onSelectAccent(e.target.value as Mark57AccentId)}
-              className="bg-transparent text-xs font-mono text-slate-200 focus:outline-none cursor-pointer"
+              className="bg-transparent text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none cursor-pointer"
             >
               {MARK57_ACCENTS.map((a) => (
-                <option key={a.id} value={a.id} className="bg-[#0d1421] text-slate-100">
+                <option key={a.id} value={a.id} className="bg-[#141917] text-[#E8ECE9]">
                   {a.label}
                 </option>
               ))}
             </select>
           </div>
 
-          <div className="flex items-center gap-1 p-1 rounded-lg bg-[#0d1421] border border-slate-800" role="group" aria-label="Operating Mode">
+          <div className="ac-segmented flex items-center gap-0.5" role="group" aria-label="Operating Mode">
             {MODES.map((mode) => (
               <button
                 key={mode}
                 type="button"
                 onClick={() => onSwitchMode(mode)}
-                className={`px-3 py-1.5 text-xs font-mono font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                className={`ac-segmented-item px-3 py-1 text-xs font-mono font-medium whitespace-nowrap shrink-0 cursor-pointer ${
                   activeMode === mode
-                    ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/40'
-                    : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    ? 'ac-segmented-item-active'
+                    : 'text-[#646D67] dark:text-[#8E9892] hover:text-[#161B18] dark:hover:text-[#E8ECE9]'
                 }`}
               >
                 {mode}
@@ -141,28 +146,28 @@ export function CoreCommandView({
       {/* Conversational Voice + Holo Canvas Panel */}
       {voicePanel}
 
-      {/* Real Host System Telemetry Strip (Mark-LVII/gui/metrics.py) */}
+      {/* Host System Telemetry Strip */}
       <section
         data-testid="host-telemetry-strip"
-        className="px-4 py-2.5 rounded-lg bg-[#0d1421] border border-slate-800/90 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums"
+        className="ac-surface rounded-2xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums"
       >
-        <div className="flex flex-wrap items-center gap-4 text-slate-300">
+        <div className="flex flex-wrap items-center gap-4 text-[#161B18] dark:text-[#E8ECE9]">
           <span>
-            <span className="text-slate-500 mr-1.5">HOST:</span>
+            <span className="text-[#646D67] dark:text-[#8E9892] mr-1.5">HOST:</span>
             {telemetry ? `${telemetry.platform} (${telemetry.cpuCount}c)` : 'Sampling host...'}
           </span>
           <span>
-            <span className="text-slate-500 mr-1.5">CPU:</span>
-            <span className="text-cyan-300">{telemetry ? `${telemetry.cpuLoadPct.toFixed(1)}%` : '—'}</span>
+            <span className="text-[#646D67] dark:text-[#8E9892] mr-1.5">CPU:</span>
+            <span className="text-[#2A8556] dark:text-[#5DBE8A]">{telemetry ? `${telemetry.cpuLoadPct.toFixed(1)}%` : '—'}</span>
           </span>
           <span>
-            <span className="text-slate-500 mr-1.5">RAM:</span>
-            <span className="text-cyan-300">
+            <span className="text-[#646D67] dark:text-[#8E9892] mr-1.5">RAM:</span>
+            <span className="text-[#2A8556] dark:text-[#5DBE8A]">
               {telemetry ? `${telemetry.memUsedGb.toFixed(1)}/${telemetry.memTotalGb.toFixed(1)} GB (${telemetry.memUsedPct.toFixed(0)}%)` : '—'}
             </span>
           </span>
           <span>
-            <span className="text-slate-500 mr-1.5">UPTIME:</span>
+            <span className="text-[#646D67] dark:text-[#8E9892] mr-1.5">UPTIME:</span>
             {telemetry ? formatUptime(telemetry.uptimeSec) : '—'}
           </span>
         </div>
@@ -170,7 +175,7 @@ export function CoreCommandView({
         <button
           type="button"
           onClick={onOpenAutomation}
-          className="text-cyan-300 hover:text-cyan-200 cursor-pointer whitespace-nowrap"
+          className="text-[#2A8556] dark:text-[#5DBE8A] hover:underline cursor-pointer whitespace-nowrap"
         >
           Workers: {telemetry?.activeTasksCount ?? 0} · Routines: {telemetry?.activeRoutinesCount ?? 0} →
         </button>
@@ -178,34 +183,34 @@ export function CoreCommandView({
 
       {/* 4-Column KPI Grid */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Active Mode</div>
-          <div className="text-lg font-semibold font-mono text-cyan-300 mt-1">{activeMode}</div>
-          <div className="text-xs text-slate-500 mt-1">Mark-LVII memory + JSON bus</div>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Active Mode</div>
+          <div className="text-lg font-display font-semibold text-[#2A8556] dark:text-[#5DBE8A] mt-1">{activeMode}</div>
+          <div className="text-xs text-[#646D67] dark:text-[#8E9892] mt-1">Mark-LVII memory + JSON bus</div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">RE Sandbox Gate</div>
-          <div className={`text-lg font-semibold font-mono mt-1 ${sandboxVerified ? 'text-emerald-400' : 'text-amber-300'}`}>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">RE Sandbox Gate</div>
+          <div className={`text-lg font-display font-semibold mt-1 ${sandboxVerified ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-amber-500'}`}>
             {sandboxVerified ? 'VM VERIFIED' : 'STATIC-ONLY'}
           </div>
-          <div className="text-xs text-slate-500 mt-1">
+          <div className="text-xs text-[#646D67] dark:text-[#8E9892] mt-1">
             {artifacts.length} artifacts · {logsCount} ledger reports
           </div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Hard Risk Limit</div>
-          <div className="text-lg font-semibold font-mono tabular-nums text-emerald-400 mt-1">
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Hard Risk Limit</div>
+          <div className="text-lg font-display font-semibold tabular-nums text-[#2A8556] dark:text-[#5DBE8A] mt-1">
             {maxRiskPct.toFixed(2)}% / trade
           </div>
-          <div className="text-xs text-slate-500 mt-1">SL + DOL + R:R enforced</div>
+          <div className="text-xs text-[#646D67] dark:text-[#8E9892] mt-1">SL + DOL + R:R enforced</div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Trading Expectancy</div>
-          <div className={`text-lg font-semibold font-mono tabular-nums mt-1 ${journalStats.expectancyR >= 0 ? 'text-cyan-300' : 'text-rose-400'}`}>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Trading Expectancy</div>
+          <div className={`text-lg font-display font-semibold tabular-nums mt-1 ${journalStats.expectancyR >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}`}>
             {journalStats.expectancyR >= 0 ? '+' : ''}{journalStats.expectancyR.toFixed(2)}R
           </div>
-          <div className="text-xs text-slate-500 mt-1">
-            {journalStats.processAdherencePct}% process adherence ({journalStats.totalTrades} trades)
+          <div className="text-xs text-[#646D67] dark:text-[#8E9892] mt-1">
+            {journalStats.processAdherencePct}% adherence ({journalStats.totalTrades} trades)
           </div>
         </div>
       </div>
@@ -214,13 +219,13 @@ export function CoreCommandView({
       {rebuiltApps.length > 0 && (
         <section
           data-testid="core-latest-rebuilt-app"
-          className="px-4 py-3 rounded-lg bg-[#0d1421] border border-emerald-500/35 flex flex-wrap items-center justify-between gap-3"
+          className="ac-surface rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3"
         >
           <div className="min-w-0 space-y-0.5">
-            <div className="text-xs font-semibold text-emerald-300">
+            <div className="text-xs font-semibold text-[#2A8556] dark:text-[#5DBE8A]">
               Latest Rebuilt Interactive App · {rebuiltApps[0].title}
             </div>
-            <div className="text-[11px] font-mono text-slate-400 truncate">
+            <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] truncate">
               {rebuiltApps[0].targetInput} — {rebuiltApps[0].summary}
             </div>
           </div>
@@ -228,18 +233,18 @@ export function CoreCommandView({
             href={rebuiltApps[0].url}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/45 hover:bg-emerald-500/25 whitespace-nowrap shrink-0"
+            className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0"
           >
             <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
-            Open Rebuilt App in New Tab
+            Open Rebuilt App
           </a>
         </section>
       )}
 
       {/* Command Stream */}
-      <section className="rounded-lg bg-[#0d1421] border border-slate-800/90 overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-medium text-slate-200">Command &amp; Reasoning Stream</h3>
+      <section className="ac-surface rounded-2xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">Command &amp; Reasoning Stream</h3>
           <div className="flex flex-wrap items-center gap-2">
             <label htmlFor="core-stream-filter" className="sr-only">
               Filter command stream
@@ -250,65 +255,52 @@ export function CoreCommandView({
               value={streamFilter}
               onChange={(e) => setStreamFilter(e.target.value)}
               placeholder="Filter log..."
-              className="bg-[#070b12] border border-slate-700/80 rounded px-2.5 py-1 text-xs font-mono text-slate-100 placeholder:text-slate-500 w-32 sm:w-40"
+              className="ac-surface-muted rounded-full px-3 py-1 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] w-32 sm:w-40 focus:outline-none"
             />
-            <button
-              type="button"
-              onClick={() => runQuick('status')}
-              className="px-2.5 py-1 text-xs rounded border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              System Status
-            </button>
-            <button
-              type="button"
-              onClick={() => runQuick('list artifacts')}
-              className="px-2.5 py-1 text-xs rounded border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              List Artifacts
-            </button>
-            <button
-              type="button"
-              onClick={() => runQuick('risk guardrails')}
-              className="px-2.5 py-1 text-xs rounded border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Risk Guardrails
-            </button>
-            <button
-              type="button"
-              onClick={() => runQuick('memory brief')}
-              className="px-2.5 py-1 text-xs rounded border border-slate-700 text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Memory Brief
-            </button>
+            {[
+              { label: 'System Status', cmd: 'status' },
+              { label: 'List Artifacts', cmd: 'list artifacts' },
+              { label: 'Risk Guardrails', cmd: 'risk guardrails' },
+              { label: 'Memory Brief', cmd: 'memory brief' },
+            ].map((b) => (
+              <button
+                key={b.cmd}
+                type="button"
+                onClick={() => runQuick(b.cmd)}
+                className="ac-glass-btn px-2.5 py-1 text-xs rounded-full cursor-pointer whitespace-nowrap"
+              >
+                {b.label}
+              </button>
+            ))}
           </div>
         </div>
 
         <div
           data-testid="command-stream"
-          className="p-4 h-80 overflow-y-auto space-y-3 bg-[#070b12] font-mono text-xs"
+          className="p-4 h-80 overflow-y-auto space-y-3 ac-surface-muted font-mono text-xs"
         >
           {visibleHistory.map((entry) => {
             const roleColor =
               entry.role === 'USER'
-                ? 'text-sky-300'
+                ? 'text-sky-600 dark:text-sky-300'
                 : entry.role === 'JARVIS'
-                  ? 'text-cyan-300'
-                  : 'text-amber-300';
+                  ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                  : 'text-amber-600 dark:text-amber-300';
             const timeLabel = new Date(entry.timestampUtc).toLocaleTimeString('en-US', { hour12: false });
             return (
               <div key={entry.id} className="leading-relaxed whitespace-pre-wrap break-words">
-                <span className="text-slate-500 mr-2 tabular-nums">[{timeLabel}]</span>
+                <span className="text-[#646D67] dark:text-[#8E9892] mr-2 tabular-nums">[{timeLabel}]</span>
                 <span className={`font-semibold mr-2 ${roleColor}`}>{entry.role}:</span>
-                <span className="text-slate-200">{entry.text}</span>
+                <span className="text-[#161B18] dark:text-[#E8ECE9]">{entry.text}</span>
               </div>
             );
           })}
           {sending && (
-            <div className="text-cyan-400">Processing command through Mark-LVII Core...</div>
+            <div className="text-[#2A8556] dark:text-[#5DBE8A]">Processing command through Mark-LVII Core...</div>
           )}
         </div>
 
-        <form onSubmit={handleSubmit} className="p-3 border-t border-slate-800/80 flex gap-2.5 bg-[#090f1a]">
+        <form onSubmit={handleSubmit} className="p-3 border-t border-black/[0.08] dark:border-white/[0.08] flex gap-2.5">
           <label htmlFor="jarvis-command-input" className="sr-only">
             Command input
           </label>
@@ -318,12 +310,12 @@ export function CoreCommandView({
             value={input}
             onChange={(e) => setInput(e.target.value)}
             placeholder="Ask JARVIS Mark-LVII or RE any app (e.g. rea Netflix, rea https://example.com, status)..."
-            className="flex-1 bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400"
+            className="flex-1 ac-surface-muted rounded-full px-3.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none"
           />
           <button
             type="submit"
             disabled={sending || !input.trim()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+            className="ac-primary-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
           >
             <Send className="w-3.5 h-3.5" aria-hidden="true" />
             Send Command

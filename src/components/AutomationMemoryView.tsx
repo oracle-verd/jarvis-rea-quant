@@ -1,12 +1,25 @@
 import { FormEvent, useCallback, useEffect, useState } from 'react';
-import { BrainCircuit, Clock, ListTodo, Pause, Play, Plus, Search, Square, Trash2 } from 'lucide-react';
+import {
+  BellRing,
+  BrainCircuit,
+  Clock,
+  ListTodo,
+  Pause,
+  Play,
+  Plus,
+  Search,
+  Send,
+  Square,
+  Trash2,
+} from 'lucide-react';
+import { RoutineRule } from '../lib/mark57Protocol';
 import {
   BackgroundTaskRecord,
   JarvisRoutine,
   MemoryCategory,
   MemoryEntryItem,
+  TelegramConfigStatus,
 } from './types';
-import { RoutineRule } from '../lib/mark57Protocol';
 
 const MEMORY_CATEGORIES: MemoryCategory[] = [
   'identity',
@@ -46,13 +59,29 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
   const [onceIso, setOnceIso] = useState('');
   const [routineBusy, setRoutineBusy] = useState(false);
 
+  // Telegram Bot Alert Config (secret stays server-side only)
+  const [tgStatus, setTgStatus] = useState<TelegramConfigStatus | null>(null);
+  const [tgBotTokenInput, setTgBotTokenInput] = useState('');
+  const [tgChatIdInput, setTgChatIdInput] = useState('');
+  const [tgEnabled, setTgEnabled] = useState(true);
+  const [tgToggles, setTgToggles] = useState({
+    killzoneSweeps: true,
+    entryTriggers: true,
+    tpSlHits: true,
+    trainingEpochs: true,
+    routineAlerts: true,
+  });
+  const [tgBusy, setTgBusy] = useState(false);
+  const [tgTesting, setTgTesting] = useState(false);
+
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadAll = useCallback(async (query = '') => {
-    const [mRes, tRes, rRes] = await Promise.all([
+    const [mRes, tRes, rRes, tgRes] = await Promise.all([
       fetch(`/api/memory?q=${encodeURIComponent(query)}`),
       fetch('/api/tasks'),
       fetch('/api/routines'),
+      fetch('/api/telegram/config'),
     ]);
     if (mRes.ok) {
       const mData = await mRes.json();
@@ -66,13 +95,22 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
       const rData = await rRes.json();
       setRoutines(rData.routines ?? []);
     }
+    if (tgRes.ok) {
+      const tgData = await tgRes.json();
+      if (tgData.telegram) {
+        const s = tgData.telegram as TelegramConfigStatus;
+        setTgStatus(s);
+        setTgChatIdInput(s.chatId ?? '');
+        setTgEnabled(s.enabled);
+        setTgToggles(s.toggles);
+      }
+    }
   }, []);
 
   useEffect(() => {
     void loadAll(memSearch);
   }, [loadAll, memSearch]);
 
-  // Poll background tasks while any task is queued/running
   useEffect(() => {
     const hasActive = tasks.some((t) => t.status === 'queued' || t.status === 'running');
     if (!hasActive) return;
@@ -85,6 +123,68 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
     }, 2500);
     return () => window.clearInterval(id);
   }, [tasks]);
+
+  async function handleSaveTelegramConfig(e: FormEvent) {
+    e.preventDefault();
+    if (tgBusy) return;
+    setTgBusy(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/telegram/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          botToken: tgBotTokenInput.trim() || undefined,
+          chatId: tgChatIdInput.trim(),
+          enabled: tgEnabled,
+          toggles: tgToggles,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.telegram) {
+        setTgStatus(data.telegram as TelegramConfigStatus);
+        setTgBotTokenInput('');
+        setFeedback('Saved Telegram alert webhook configuration.');
+      } else {
+        setFeedback(data.error ?? 'Failed to save Telegram configuration.');
+      }
+    } finally {
+      setTgBusy(false);
+    }
+  }
+
+  async function handleClearStoredToken() {
+    setTgBusy(true);
+    try {
+      const resp = await fetch('/api/telegram/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clearStoredToken: true }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.telegram) {
+        setTgStatus(data.telegram as TelegramConfigStatus);
+        setFeedback('Cleared stored Telegram bot token from server vault.');
+      }
+    } finally {
+      setTgBusy(false);
+    }
+  }
+
+  async function handleSendTelegramTest() {
+    setTgTesting(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/telegram/test', { method: 'POST' });
+      const data = await resp.json();
+      if (data.telegram) {
+        setTgStatus(data.telegram as TelegramConfigStatus);
+      }
+      setFeedback(data.ok ? 'Telegram test ping dispatched successfully.' : data.error ?? 'Telegram test ping failed.');
+    } finally {
+      setTgTesting(false);
+    }
+  }
 
   async function handleSaveMemory(e: FormEvent) {
     e.preventDefault();
@@ -254,30 +354,171 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
   return (
     <div className="space-y-6" data-testid="automation-memory-view">
       <div>
-        <h2 className="text-base font-semibold text-slate-100">
-          JARVIS Mark-LVII Memory, Autonomous Workers &amp; Routines
-        </h2>
-        <p className="text-xs text-slate-400 mt-0.5">
-          Bounded 6-category long-term memory injected into voice/text prompts, SSRF-safe autonomous background workers, and rule-based routines.
-        </p>
+        <div className="text-[11px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
+          Memory Vault, Autonomous Daemons &amp; Alert Webhooks
+        </div>
+        <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#161B18] dark:text-[#E8ECE9] tracking-tight">
+          JARVIS Memory, Background Workers, Routines &amp; Telegram Alerts
+        </h1>
       </div>
 
       {feedback && (
-        <div className="px-3.5 py-2.5 rounded-md bg-cyan-500/10 border border-cyan-500/35 text-xs font-mono text-cyan-200">
+        <div role="status" className="ac-surface rounded-xl px-4 py-2.5 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
           {feedback}
         </div>
       )}
 
-      {/* 1. Long-Term Memory */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
+      {/* 0. Telegram Trade, Killzone & Epoch Alerts */}
+      <section data-testid="telegram-alerts-section" className="ac-surface rounded-2xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
-            <BrainCircuit className="w-4 h-4 text-cyan-300" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-100">Long-Term Persistent Memory</h3>
-            <span className="text-xs font-mono text-slate-400">({memories.length} entries)</span>
+            <BellRing className="w-4 h-4 text-[#5DBE8A]" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                Telegram Bot Alerts &amp; Webhook Dispatcher
+              </h3>
+              <p className="text-xs text-[#646D67] dark:text-[#8E9892]">
+                Server-side dispatch only (tokens never return to the browser). Supports TELEGRAM_BOT_TOKEN env or encrypted local vault.
+              </p>
+            </div>
+          </div>
+
+          <div className="text-xs font-mono">
+            {tgStatus?.configured ? (
+              <span className="text-[#2A8556] dark:text-[#5DBE8A]">
+                CONNECTED ({tgStatus.maskedToken || 'ENV'})
+              </span>
+            ) : (
+              <span className="text-amber-500">AWAITING BOT TOKEN / CHAT ID</span>
+            )}
+          </div>
+        </div>
+
+        <form onSubmit={handleSaveTelegramConfig} className="space-y-4">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-5">
+              <label htmlFor="tg-bot-token" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
+                Bot Token {tgStatus?.maskedToken ? `(Current: ${tgStatus.maskedToken})` : '(Write-Only)'}
+              </label>
+              <input
+                id="tg-bot-token"
+                type="password"
+                value={tgBotTokenInput}
+                onChange={(e) => setTgBotTokenInput(e.target.value)}
+                placeholder={tgStatus?.source === 'stored' ? 'Leave blank to keep saved token...' : '123456:ABC-DEF...'}
+                className="w-full ac-surface-muted rounded-lg px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
+              />
+            </div>
+            <div className="md:col-span-4">
+              <label htmlFor="tg-chat-id" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
+                Telegram Chat ID
+              </label>
+              <input
+                id="tg-chat-id"
+                type="text"
+                value={tgChatIdInput}
+                onChange={(e) => setTgChatIdInput(e.target.value)}
+                placeholder="-1001234567890"
+                className="w-full ac-surface-muted rounded-lg px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
+              />
+            </div>
+            <div className="md:col-span-3 flex items-center gap-2">
+              <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={tgEnabled}
+                  onChange={(e) => setTgEnabled(e.target.checked)}
+                />
+                Enabled
+              </label>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-3 text-xs text-[#161B18] dark:text-[#E8ECE9]">
+            {(
+              [
+                { key: 'killzoneSweeps', label: 'Killzone Sweeps (Score ≥ 7.5)' },
+                { key: 'entryTriggers', label: 'Paper Entry Triggers' },
+                { key: 'tpSlHits', label: 'TP1 / TP2 / SL Closures' },
+                { key: 'trainingEpochs', label: 'AI Training Epochs' },
+                { key: 'routineAlerts', label: 'Scheduled Routines' },
+              ] as const
+            ).map((item) => (
+              <label
+                key={item.key}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full ac-surface-muted cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={tgToggles[item.key]}
+                  onChange={(e) =>
+                    setTgToggles((prev) => ({ ...prev, [item.key]: e.target.checked }))
+                  }
+                />
+                <span>{item.label}</span>
+              </label>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="submit"
+              disabled={tgBusy}
+              className="ac-primary-btn px-4 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+            >
+              {tgBusy ? 'Saving...' : 'Save Telegram Config'}
+            </button>
+            <button
+              type="button"
+              data-testid="telegram-test-btn"
+              disabled={tgTesting}
+              onClick={() => void handleSendTelegramTest()}
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+            >
+              <Send className="w-3.5 h-3.5" aria-hidden="true" />
+              {tgTesting ? 'Sending Test...' : 'Send Test Alert'}
+            </button>
+            {tgStatus?.source === 'stored' && (
+              <button
+                type="button"
+                onClick={() => void handleClearStoredToken()}
+                className="ac-glass-btn px-3 py-1.5 rounded-full text-xs text-rose-500 cursor-pointer"
+              >
+                Clear Saved Token
+              </button>
+            )}
+          </div>
+        </form>
+
+        {tgStatus && tgStatus.recentDeliveries.length > 0 && (
+          <div className="ac-surface-muted rounded-xl p-3 space-y-1 text-[11px] font-mono max-h-32 overflow-y-auto">
+            <div className="text-[#646D67] dark:text-[#8E9892] uppercase">Recent Alert Dispatches</div>
+            {tgStatus.recentDeliveries.slice(0, 6).map((log, i) => (
+              <div key={log.id ?? i} className="flex items-center justify-between gap-2">
+                <span className="truncate text-[#161B18] dark:text-[#E8ECE9]">
+                  [{log.category}] {log.title}
+                </span>
+                <span className={log.ok ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}>
+                  {log.ok ? 'DELIVERED' : log.statusText}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 1. Long-Term Memory */}
+      <section className="ac-surface rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <BrainCircuit className="w-4 h-4 text-[#5DBE8A]" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+              Long-Term Persistent Memory
+            </h3>
+            <span className="text-xs font-mono text-[#646D67] dark:text-[#8E9892]">({memories.length} entries)</span>
           </div>
           <div className="relative w-full sm:w-64">
-            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
+            <Search className="w-3.5 h-3.5 text-[#646D67] absolute left-2.5 top-1/2 -translate-y-1/2" aria-hidden="true" />
             <label htmlFor="memory-search-input" className="sr-only">
               Search memory entries
             </label>
@@ -287,21 +528,21 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={memSearch}
               onChange={(e) => setMemSearch(e.target.value)}
               placeholder="Filter memory key or value..."
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md pl-8 pr-3 py-1.5 text-xs font-mono text-slate-100 placeholder:text-slate-500"
+              className="w-full ac-surface-muted rounded-lg pl-8 pr-3 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
         </div>
 
         <form onSubmit={handleSaveMemory} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
           <div className="md:col-span-2">
-            <label htmlFor="mem-cat-select" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="mem-cat-select" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Category
             </label>
             <select
               id="mem-cat-select"
               value={memCategory}
               onChange={(e) => setMemCategory(e.target.value as MemoryCategory)}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               {MEMORY_CATEGORIES.map((c) => (
                 <option key={c} value={c}>
@@ -311,7 +552,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
             </select>
           </div>
           <div className="md:col-span-3">
-            <label htmlFor="mem-key-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="mem-key-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Key
             </label>
             <input
@@ -320,11 +561,11 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={memKey}
               onChange={(e) => setMemKey(e.target.value)}
               placeholder="e.g. primary_market"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-5">
-            <label htmlFor="mem-val-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="mem-val-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Fact / Preference
             </label>
             <input
@@ -333,14 +574,14 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={memValue}
               onChange={(e) => setMemValue(e.target.value)}
               placeholder="e.g. NQ1! NY AM Killzone 08:30-11:00 NY"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-2 flex items-end">
             <button
               type="submit"
               disabled={memBusy || !memKey.trim() || !memValue.trim()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="w-full ac-primary-btn inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               Save Memory
@@ -348,9 +589,11 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
           </div>
         </form>
 
-        <div className="divide-y divide-slate-800/70 rounded-md border border-slate-800/80 bg-[#070b12]">
+        <div className="divide-y divide-black/[0.06] dark:divide-white/[0.06] rounded-xl ac-surface-muted">
           {memories.length === 0 ? (
-            <div className="p-3 text-xs font-mono text-slate-500">No matching memory entries found.</div>
+            <div className="p-3 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
+              No matching memory entries found.
+            </div>
           ) : (
             memories.map((item) => (
               <div
@@ -359,16 +602,16 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                 className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="font-mono text-cyan-300">
+                  <div className="font-mono text-[#2A8556] dark:text-[#5DBE8A]">
                     [{item.category}/{item.key}]
                   </div>
-                  <div className="text-slate-200 mt-0.5 break-words">{item.value}</div>
+                  <div className="text-[#161B18] dark:text-[#E8ECE9] mt-0.5 break-words">{item.value}</div>
                 </div>
                 <button
                   type="button"
                   onClick={() => void handleDeleteMemory(item.category, item.key)}
                   aria-label={`Delete memory ${item.category} ${item.key}`}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 text-slate-400 hover:text-rose-300 hover:border-rose-500/40 cursor-pointer shrink-0"
+                  className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-rose-500 cursor-pointer shrink-0"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   Delete
@@ -380,15 +623,15 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
       </section>
 
       {/* 2. Autonomous Background Tasks */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
+      <section className="ac-surface rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2">
-          <ListTodo className="w-4 h-4 text-cyan-300" aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-slate-100">Autonomous Background Workers</h3>
+          <ListTodo className="w-4 h-4 text-[#5DBE8A]" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">Autonomous Background Workers</h3>
         </div>
 
         <form onSubmit={handleStartTask} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
           <div className="md:col-span-3">
-            <label htmlFor="task-title-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="task-title-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Task Title
             </label>
             <input
@@ -397,18 +640,18 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={taskTitle}
               onChange={(e) => setTaskTitle(e.target.value)}
               placeholder="e.g. Audit public API surface"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-2">
-            <label htmlFor="task-kind-select" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="task-kind-select" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Worker Kind
             </label>
             <select
               id="task-kind-select"
               value={taskKind}
               onChange={(e) => setTaskKind(e.target.value as 'research' | 'rea' | 'general')}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               <option value="research">research</option>
               <option value="rea">rea</option>
@@ -416,7 +659,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
             </select>
           </div>
           <div className="md:col-span-5">
-            <label htmlFor="task-prompt-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="task-prompt-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Objective Prompt
             </label>
             <input
@@ -424,15 +667,15 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               type="text"
               value={taskPrompt}
               onChange={(e) => setTaskPrompt(e.target.value)}
-              placeholder="Inspect https://... or workspace artifacts and summarize verified findings"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              placeholder="Inspect https://... or workspace artifacts"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-2 flex items-end">
             <button
               type="submit"
               disabled={taskBusy || !taskTitle.trim() || !taskPrompt.trim()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="w-full ac-primary-btn inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
               <Play className="w-3.5 h-3.5" aria-hidden="true" />
               Start Task
@@ -442,7 +685,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
 
         <div className="space-y-3">
           {tasks.length === 0 ? (
-            <div className="p-3 rounded-md border border-slate-800/80 bg-[#070b12] text-xs font-mono text-slate-500">
+            <div className="p-3 rounded-xl ac-surface-muted text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
               No background worker tasks recorded yet.
             </div>
           ) : (
@@ -450,42 +693,34 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               const isActive = task.status === 'queued' || task.status === 'running';
               const statusTone =
                 task.status === 'done'
-                  ? 'text-emerald-400'
+                  ? 'text-[#2A8556] dark:text-[#5DBE8A]'
                   : task.status === 'failed' || task.status === 'cancelled'
-                    ? 'text-rose-400'
-                    : 'text-amber-300';
+                    ? 'text-rose-500'
+                    : 'text-amber-500';
               return (
                 <div
                   key={task.id}
                   data-testid={`task-card-${task.id}`}
-                  className="p-3 rounded-md border border-slate-800/80 bg-[#070b12] space-y-2 text-xs"
+                  className="p-3.5 rounded-xl ac-surface-muted space-y-2 text-xs"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="font-semibold text-slate-100">
+                    <div className="font-semibold text-[#161B18] dark:text-[#E8ECE9]">
                       {task.title}{' '}
-                      <span className="font-mono text-slate-500 font-normal">({task.kind})</span>
+                      <span className="font-mono text-[#646D67] dark:text-[#8E9892] font-normal">({task.kind})</span>
                     </div>
                     <div className={`font-mono font-medium uppercase ${statusTone}`}>
                       {task.status} · Round {task.rounds}/{task.maxRounds}
                     </div>
                   </div>
-                  <div className="text-slate-400 font-mono">{task.prompt}</div>
-
-                  {task.sourcesChecked.length > 0 && (
-                    <div className="text-[11px] font-mono text-slate-400">
-                      Sources checked: {task.sourcesChecked.join(', ')}
-                    </div>
-                  )}
+                  <div className="text-[#646D67] dark:text-[#8E9892] font-mono">{task.prompt}</div>
 
                   {task.resultSummary && (
-                    <div className="p-2.5 rounded bg-[#0d1421] border border-slate-800 text-slate-200 font-mono whitespace-pre-wrap break-words">
+                    <div className="p-2.5 rounded-lg ac-surface text-[#161B18] dark:text-[#E8ECE9] font-mono whitespace-pre-wrap break-words">
                       {task.resultSummary}
                     </div>
                   )}
 
-                  {task.error && (
-                    <div className="text-rose-300 font-mono">{task.error}</div>
-                  )}
+                  {task.error && <div className="text-rose-500 font-mono">{task.error}</div>}
 
                   {isActive && (
                     <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -494,26 +729,26 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                         value={steerDrafts[task.id] ?? ''}
                         onChange={(e) => setSteerDrafts((prev) => ({ ...prev, [task.id]: e.target.value }))}
                         placeholder="Send live steering instruction..."
-                        className="flex-1 min-w-[200px] bg-[#0d1421] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                        className="flex-1 min-w-[200px] ac-surface rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                       />
                       <button
                         type="button"
                         onClick={() => void handleSteerTask(task.id)}
-                        className="px-2.5 py-1.5 rounded border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/15 cursor-pointer whitespace-nowrap"
+                        className="ac-glass-btn px-2.5 py-1.5 rounded-full cursor-pointer"
                       >
                         Steer
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleStopTask(task.id, true)}
-                        className="px-2.5 py-1.5 rounded border border-amber-500/40 text-amber-200 hover:bg-amber-500/15 cursor-pointer whitespace-nowrap"
+                        className="ac-glass-btn px-2.5 py-1.5 rounded-full text-amber-500 cursor-pointer"
                       >
                         Finish Early
                       </button>
                       <button
                         type="button"
                         onClick={() => void handleStopTask(task.id, false)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-rose-500/40 text-rose-200 hover:bg-rose-500/15 cursor-pointer whitespace-nowrap"
+                        className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1.5 rounded-full text-rose-500 cursor-pointer"
                       >
                         <Square className="w-3 h-3" aria-hidden="true" />
                         Cancel
@@ -528,15 +763,15 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
       </section>
 
       {/* 3. Scheduled Routines */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
+      <section className="ac-surface rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2">
-          <Clock className="w-4 h-4 text-cyan-300" aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-slate-100">Scheduled Routines Engine</h3>
+          <Clock className="w-4 h-4 text-[#5DBE8A]" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">Scheduled Routines Engine</h3>
         </div>
 
         <form onSubmit={handleCreateRoutine} className="grid grid-cols-1 md:grid-cols-12 gap-2.5">
           <div className="md:col-span-3">
-            <label htmlFor="routine-name-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="routine-name-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Routine Name
             </label>
             <input
@@ -545,18 +780,18 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={routineName}
               onChange={(e) => setRoutineName(e.target.value)}
               placeholder="e.g. London Killzone Sweep"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-2">
-            <label htmlFor="routine-type-select" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="routine-type-select" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Cadence
             </label>
             <select
               id="routine-type-select"
               value={ruleType}
               onChange={(e) => setRuleType(e.target.value as 'interval' | 'weekly' | 'monthly' | 'once')}
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               <option value="interval">Interval (min)</option>
               <option value="weekly">Weekly (UTC)</option>
@@ -567,7 +802,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
           <div className="md:col-span-2">
             {ruleType === 'interval' && (
               <>
-                <label htmlFor="routine-interval-input" className="block text-[11px] text-slate-400 mb-1">
+                <label htmlFor="routine-interval-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Every (min &ge;5)
                 </label>
                 <input
@@ -576,7 +811,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                   min={5}
                   value={intervalMinutes}
                   onChange={(e) => setIntervalMinutes(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </>
             )}
@@ -584,7 +819,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               <div className="flex gap-1.5">
                 {ruleType === 'monthly' && (
                   <div className="w-16">
-                    <label htmlFor="routine-day-input" className="block text-[11px] text-slate-400 mb-1">
+                    <label htmlFor="routine-day-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                       Day
                     </label>
                     <input
@@ -594,12 +829,12 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                       max={31}
                       value={monthlyDay}
                       onChange={(e) => setMonthlyDay(e.target.value)}
-                      className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2 py-2 text-xs font-mono text-slate-100"
+                      className="w-full ac-surface-muted rounded-lg px-2 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                     />
                   </div>
                 )}
                 <div className="flex-1">
-                  <label htmlFor="routine-time-input" className="block text-[11px] text-slate-400 mb-1">
+                  <label htmlFor="routine-time-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                     UTC HH:MM
                   </label>
                   <input
@@ -608,14 +843,14 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                     value={timeHhmm}
                     onChange={(e) => setTimeHhmm(e.target.value)}
                     placeholder="13:30"
-                    className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+                    className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                   />
                 </div>
               </div>
             )}
             {ruleType === 'once' && (
               <>
-                <label htmlFor="routine-once-input" className="block text-[11px] text-slate-400 mb-1">
+                <label htmlFor="routine-once-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Target Date/Time
                 </label>
                 <input
@@ -623,13 +858,13 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                   type="datetime-local"
                   value={onceIso}
                   onChange={(e) => setOnceIso(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2 py-2 text-xs font-mono text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </>
             )}
           </div>
           <div className="md:col-span-3">
-            <label htmlFor="routine-instruction-input" className="block text-[11px] text-slate-400 mb-1">
+            <label htmlFor="routine-instruction-input" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Action / Alert
             </label>
             <input
@@ -638,14 +873,14 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
               value={routineInstruction}
               onChange={(e) => setRoutineInstruction(e.target.value)}
               placeholder="Check BSL/SSL sweep and risk status"
-              className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div className="md:col-span-2 flex items-end">
             <button
               type="submit"
               disabled={routineBusy || !routineName.trim() || !routineInstruction.trim()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="w-full ac-primary-btn inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
               <Plus className="w-3.5 h-3.5" aria-hidden="true" />
               Add Routine
@@ -653,9 +888,9 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
           </div>
         </form>
 
-        <div className="divide-y divide-slate-800/70 rounded-md border border-slate-800/80 bg-[#070b12]">
+        <div className="divide-y divide-black/[0.06] dark:divide-white/[0.06] rounded-xl ac-surface-muted">
           {routines.length === 0 ? (
-            <div className="p-3 text-xs font-mono text-slate-500">No routines scheduled.</div>
+            <div className="p-3 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">No routines scheduled.</div>
           ) : (
             routines.map((r) => (
               <div
@@ -664,24 +899,24 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                 className="px-3 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
               >
                 <div className="min-w-0 flex-1 space-y-0.5">
-                  <div className="font-medium text-slate-100 flex flex-wrap items-center gap-2">
+                  <div className="font-medium text-[#161B18] dark:text-[#E8ECE9] flex flex-wrap items-center gap-2">
                     <span>{r.name}</span>
-                    <span className={`font-mono text-[11px] ${r.enabled ? 'text-emerald-400' : 'text-slate-500'}`}>
+                    <span className={`font-mono text-[11px] ${r.enabled ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67]'}`}>
                       {r.enabled ? 'ACTIVE' : 'PAUSED'}
                     </span>
                   </div>
-                  <div className="text-slate-400 font-mono">
+                  <div className="text-[#646D67] dark:text-[#8E9892] font-mono">
                     {r.ruleSummary} · Next:{' '}
                     {r.nextFireUtc ? new Date(r.nextFireUtc).toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '—'}
                     {' · '}Fired {r.fireCount}x
                   </div>
-                  <div className="text-slate-300">{r.instruction}</div>
+                  <div className="text-[#161B18] dark:text-[#E8ECE9]">{r.instruction}</div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => void handleToggleRoutine(r.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                    className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full cursor-pointer whitespace-nowrap"
                   >
                     {r.enabled ? <Pause className="w-3 h-3" aria-hidden="true" /> : <Play className="w-3 h-3" aria-hidden="true" />}
                     {r.enabled ? 'Pause' : 'Resume'}
@@ -690,7 +925,7 @@ export function AutomationMemoryView({ onStateNote }: AutomationMemoryViewProps)
                     type="button"
                     onClick={() => void handleDeleteRoutine(r.id)}
                     aria-label={`Delete routine ${r.name}`}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-700 text-slate-400 hover:text-rose-300 hover:border-rose-500/40 cursor-pointer whitespace-nowrap"
+                    className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-rose-500 cursor-pointer whitespace-nowrap"
                   >
                     <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                     Delete

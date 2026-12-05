@@ -1,4 +1,7 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
+import { CheckCircle2, RefreshCw, ShieldAlert } from 'lucide-react';
+import { buildJournalRCurve, EquityPeriodFilter } from '../lib/backtestEngine';
+import { type AssetDossier } from '../lib/ipdaEngine';
 import {
   ALL_FAILURE_TAGS,
   FailureTag,
@@ -6,12 +9,16 @@ import {
   TradeQuadrant,
   TradeRecord,
 } from '../lib/learningJournal';
-import { JournalStats } from './types';
+import { EquityCurveChart } from './OverviewPulseCharts';
+import { JournalStats, ReadinessStepState } from './types';
 
 interface LearningJournalViewProps {
   trades: TradeRecord[];
   ruleWeights: RuleWeightRecord[];
   stats: JournalStats;
+  startingCapitalUsd?: number;
+  readinessChecklist?: ReadinessStepState[];
+  onAutoVerifyAllReadiness?: () => Promise<void>;
   onJournalUpdated: (payload: { trades: TradeRecord[]; ruleWeights: RuleWeightRecord[]; stats: JournalStats }) => void;
   onWeightsUpdated: (ruleWeights: RuleWeightRecord[]) => void;
 }
@@ -27,10 +34,14 @@ export function LearningJournalView({
   trades,
   ruleWeights,
   stats,
+  startingCapitalUsd = 100_000,
+  readinessChecklist = [],
+  onAutoVerifyAllReadiness,
   onJournalUpdated,
   onWeightsUpdated,
 }: LearningJournalViewProps) {
   const [filterQuad, setFilterQuad] = useState<'ALL' | TradeQuadrant>('ALL');
+  const [rPeriod, setRPeriod] = useState<EquityPeriodFilter>('ALL');
 
   // Log trade form
   const [symbol, setSymbol] = useState('NQ1!');
@@ -42,6 +53,7 @@ export function LearningJournalView({
   const [notes, setNotes] = useState('');
   const [submittingTrade, setSubmittingTrade] = useState(false);
   const [tradeFeedback, setTradeFeedback] = useState<string | null>(null);
+  const [overrideReadinessGate, setOverrideReadinessGate] = useState(false);
 
   // Rule weight proposal form
   const [ruleKey, setRuleKey] = useState('ny_am_fvg_ce_weight');
@@ -51,13 +63,71 @@ export function LearningJournalView({
   const [rationale, setRationale] = useState('Testing sample-size gate against recent stop-outs.');
   const [weightFeedback, setWeightFeedback] = useState<string | null>(null);
 
+  // Synced IPDA Per-Asset Dossiers
+  const [assetDossiers, setAssetDossiers] = useState<AssetDossier[]>([]);
+  const [verifyingAsset, setVerifyingAsset] = useState<string | null>(null);
+  const [assetVerifyNote, setAssetVerifyNote] = useState<string | null>(null);
+
+  const readinessVerifiedCount = readinessChecklist.filter((s) => s.checked).length;
+  const readinessAllComplete =
+    readinessChecklist.length === 0 || readinessVerifiedCount === readinessChecklist.length;
+  const canLogTrade = readinessAllComplete || overrideReadinessGate;
+
+  const rCurvePoints = buildJournalRCurve(trades, rPeriod, startingCapitalUsd);
+
+  async function loadAssetDossiers() {
+    try {
+      const resp = await fetch('/api/ict/asset-ledger');
+      if (resp.ok) {
+        const data = await resp.json();
+        setAssetDossiers(data.dossiers ?? []);
+      }
+    } catch {
+      // Ignore transient network error
+    }
+  }
+
+  useEffect(() => {
+    void loadAssetDossiers();
+  }, []);
+
+  async function handleVerifyAssetInJournal(targetSymbol: string) {
+    setVerifyingAsset(targetSymbol);
+    setAssetVerifyNote(null);
+    try {
+      const resp = await fetch('/api/ict/asset-ledger/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: targetSymbol, auditLatestWithGemini: true }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        await loadAssetDossiers();
+        if (data.journal && data.journalStats) {
+          onJournalUpdated({
+            trades: data.journal.trades,
+            ruleWeights: data.journal.ruleWeights,
+            stats: data.journalStats,
+          });
+        }
+        setAssetVerifyNote(
+          `${targetSymbol}: evaluated ${data.evaluatedCount ?? 0} thesis entries · synced ${data.journalSyncedCount ?? 0} resolved outcomes.`,
+        );
+      } else {
+        setAssetVerifyNote(data.error ?? `Failed to verify ${targetSymbol}.`);
+      }
+    } finally {
+      setVerifyingAsset(null);
+    }
+  }
+
   function toggleTag(tag: FailureTag) {
     setSelectedTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
   }
 
   async function handleLogTrade(e: FormEvent) {
     e.preventDefault();
-    if (!symbol.trim() || submittingTrade) return;
+    if (!symbol.trim() || submittingTrade || !canLogTrade) return;
     setSubmittingTrade(true);
     setTradeFeedback(null);
     try {
@@ -125,35 +195,44 @@ export function LearningJournalView({
   const visibleTrades = filterQuad === 'ALL' ? trades : trades.filter((t) => t.quadrant === filterQuad);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-testid="learning-journal-view">
       <div>
-        <h2 className="text-base font-semibold text-slate-100">Continuous Trading Learning Journal</h2>
-        <p className="text-xs text-slate-400 mt-0.5">
-          Separates good-process variance from rule violations and gates rule-weight updates behind minimum out-of-sample thresholds.
+        <div className="text-[11px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
+          Attribution &amp; Sample-Size Governance
+        </div>
+        <h1 className="font-display text-xl sm:text-2xl font-semibold text-[#161B18] dark:text-[#E8ECE9] tracking-tight">
+          Continuous Trading Learning Journal
+        </h1>
+        <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+          Separates good-process variance from rule violations, tracks cumulative R-trajectory, and gates rule weights behind minimum out-of-sample floors.
         </p>
       </div>
 
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Logged Trades</div>
-          <div className="text-lg font-mono tabular-nums font-semibold text-slate-100 mt-1">{stats.totalTrades}</div>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Logged Trades</div>
+          <div className="text-xl font-display tabular-nums font-semibold text-[#161B18] dark:text-[#E8ECE9] mt-1">
+            {stats.totalTrades}
+          </div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Win Rate</div>
-          <div className="text-lg font-mono tabular-nums font-semibold text-cyan-300 mt-1">{stats.winRatePct}%</div>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Win Rate</div>
+          <div className="text-xl font-display tabular-nums font-semibold text-[#2A8556] dark:text-[#5DBE8A] mt-1">
+            {stats.winRatePct}%
+          </div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Process Adherence</div>
-          <div className="text-lg font-mono tabular-nums font-semibold text-emerald-400 mt-1">
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Process Adherence</div>
+          <div className="text-xl font-display tabular-nums font-semibold text-[#2A8556] dark:text-[#5DBE8A] mt-1">
             {stats.processAdherencePct}%
           </div>
         </div>
-        <div className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90">
-          <div className="text-xs text-slate-400">Expectancy (Avg R)</div>
+        <div className="ac-surface rounded-2xl p-4">
+          <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">Expectancy (Avg R)</div>
           <div
-            className={`text-lg font-mono tabular-nums font-semibold mt-1 ${
-              stats.expectancyR >= 0 ? 'text-emerald-400' : 'text-rose-400'
+            className={`text-xl font-display tabular-nums font-semibold mt-1 ${
+              stats.expectancyR >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'
             }`}
           >
             {stats.expectancyR >= 0 ? '+' : ''}
@@ -162,18 +241,74 @@ export function LearningJournalView({
         </div>
       </div>
 
+      {/* Cumulative R-Curve with Interactive Slicer */}
+      <EquityCurveChart
+        title="Cumulative Expectancy Trajectory (R-Multiple)"
+        subtitle="Verified trade executions sorted chronologically across active workspace"
+        points={rCurvePoints}
+        period={rPeriod}
+        onChangePeriod={setRPeriod}
+        periodOptions={['SESSION', '7D', '30D', '90D', 'ALL']}
+        valueMode="R"
+      />
+
       {/* Log Trade + Sample-Size Weight Gate */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <form
           onSubmit={handleLogTrade}
-          className="lg:col-span-7 p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4"
+          className="lg:col-span-7 ac-surface rounded-2xl p-5 space-y-4"
         >
-          <h3 className="text-sm font-semibold text-slate-200 pb-2 border-b border-slate-800/80">
-            Record Post-Trade Attribution
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
+            <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+              Record Post-Trade Attribution
+            </h3>
+            {readinessChecklist.length > 0 && (
+              <span
+                className={`inline-flex items-center gap-1 text-[11px] font-mono ${
+                  readinessAllComplete
+                    ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                    : 'text-amber-500'
+                }`}
+              >
+                {readinessAllComplete ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                Killzone Protocol: {readinessVerifiedCount}/{readinessChecklist.length}
+              </span>
+            )}
+          </div>
+
+          {!canLogTrade && (
+            <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs space-y-2">
+              <div className="font-mono text-amber-600 dark:text-amber-200">
+                Pre-Killzone 4-Step Protocol is {readinessVerifiedCount}/{readinessChecklist.length} verified. Confirm checklist steps before logging execution, or log as historical backfill.
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {onAutoVerifyAllReadiness && (
+                  <button
+                    type="button"
+                    onClick={() => void onAutoVerifyAllReadiness()}
+                    className="ac-primary-btn px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
+                  >
+                    Confirm All 4 Steps
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOverrideReadinessGate(true)}
+                  className="ac-glass-btn px-3 py-1 rounded-full text-xs font-medium cursor-pointer"
+                >
+                  Log Historical Backfill
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
-              <label htmlFor="j-symbol" className="block text-xs text-slate-400 mb-1">
+              <label htmlFor="j-symbol" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                 Symbol
               </label>
               <input
@@ -181,25 +316,25 @@ export function LearningJournalView({
                 type="text"
                 value={symbol}
                 onChange={(e) => setSymbol(e.target.value)}
-                className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
               />
             </div>
             <div>
-              <label htmlFor="j-bias" className="block text-xs text-slate-400 mb-1">
+              <label htmlFor="j-bias" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                 HTF Bias
               </label>
               <select
                 id="j-bias"
                 value={htfBias}
                 onChange={(e) => setHtfBias(e.target.value as 'BULLISH' | 'BEARISH')}
-                className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
               >
                 <option value="BEARISH">BEARISH</option>
                 <option value="BULLISH">BULLISH</option>
               </select>
             </div>
             <div>
-              <label htmlFor="j-r" className="block text-xs text-slate-400 mb-1">
+              <label htmlFor="j-r" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                 Realized R
               </label>
               <input
@@ -208,11 +343,11 @@ export function LearningJournalView({
                 step="0.1"
                 value={rMultiple}
                 onChange={(e) => setRMultiple(e.target.value)}
-                className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
               />
             </div>
             <div className="flex items-end pb-1.5">
-              <label className="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs text-[#161B18] dark:text-[#E8ECE9] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={processFollowed}
@@ -224,7 +359,7 @@ export function LearningJournalView({
           </div>
 
           <div>
-            <label htmlFor="j-killzone" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="j-killzone" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Session / Killzone
             </label>
             <input
@@ -232,12 +367,14 @@ export function LearningJournalView({
               type="text"
               value={killzone}
               onChange={(e) => setKillzone(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
 
           <div>
-            <div className="text-xs text-slate-400 mb-1.5">Root-Cause Failure Tags (optional)</div>
+            <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1.5">
+              Root-Cause Failure Tags (optional)
+            </div>
             <div className="flex flex-wrap gap-1.5">
               {ALL_FAILURE_TAGS.map((tag) => {
                 const active = selectedTags.includes(tag);
@@ -246,10 +383,10 @@ export function LearningJournalView({
                     key={tag}
                     type="button"
                     onClick={() => toggleTag(tag)}
-                    className={`px-2 py-1 rounded text-[11px] font-mono border cursor-pointer transition-colors ${
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-mono border cursor-pointer transition-colors ${
                       active
-                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-200'
-                        : 'bg-[#070b12] border-slate-800 text-slate-400 hover:text-slate-200'
+                        ? 'bg-rose-500/20 border-rose-500/50 text-rose-500 dark:text-rose-200'
+                        : 'ac-glass-btn text-[#646D67] dark:text-[#8E9892]'
                     }`}
                   >
                     {tag}
@@ -260,7 +397,7 @@ export function LearningJournalView({
           </div>
 
           <div>
-            <label htmlFor="j-notes" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="j-notes" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
               Execution Notes
             </label>
             <input
@@ -269,20 +406,20 @@ export function LearningJournalView({
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               placeholder="What happened between entry and exit?"
-              className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
 
           <div className="flex flex-wrap items-center gap-3">
             <button
               type="submit"
-              disabled={submittingTrade}
-              className="px-4 py-2 rounded-md text-xs font-medium bg-amber-500/15 text-amber-200 border border-amber-500/45 hover:bg-amber-500/25 cursor-pointer"
+              disabled={submittingTrade || !canLogTrade}
+              className="ac-primary-btn px-4 py-2 rounded-full text-xs font-medium cursor-pointer disabled:opacity-45"
             >
               {submittingTrade ? 'Logging...' : 'Log Trade'}
             </button>
             {tradeFeedback && (
-              <span role="status" className="text-xs font-mono text-emerald-300">
+              <span role="status" className="text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
                 {tradeFeedback}
               </span>
             )}
@@ -290,29 +427,34 @@ export function LearningJournalView({
         </form>
 
         {/* Rule Weight Sample-Size Gate */}
-        <section className="lg:col-span-5 p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-200 pb-2 border-b border-slate-800/80">
+        <section className="lg:col-span-5 ac-surface rounded-2xl p-5 space-y-4">
+          <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9] pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
             Sample-Size-Gated Rule Weights (Min 15)
           </h3>
 
           <div className="space-y-2 text-xs">
             {ruleWeights.map((rw) => (
-              <div key={rw.ruleKey} className="p-2.5 rounded bg-[#070b12] border border-slate-800 flex items-center justify-between gap-3">
+              <div
+                key={rw.ruleKey}
+                className="ac-surface-muted p-2.5 rounded-xl flex items-center justify-between gap-3"
+              >
                 <div className="min-w-0">
-                  <div className="font-mono text-slate-200 truncate">{rw.ruleKey}</div>
-                  <div className="text-[11px] text-slate-400 font-mono">
+                  <div className="font-mono text-[#161B18] dark:text-[#E8ECE9] truncate">{rw.ruleKey}</div>
+                  <div className="text-[11px] text-[#646D67] dark:text-[#8E9892] font-mono">
                     Samples: {rw.sampleCount}/{rw.minSamplesRequired} · {rw.status}
                   </div>
                 </div>
-                <div className="font-mono tabular-nums text-cyan-300 font-semibold shrink-0">{rw.weight}</div>
+                <div className="font-mono tabular-nums text-[#2A8556] dark:text-[#5DBE8A] font-semibold shrink-0">
+                  {rw.weight}
+                </div>
               </div>
             ))}
           </div>
 
-          <form onSubmit={handleProposeWeight} className="space-y-3 pt-3 border-t border-slate-800/80">
+          <form onSubmit={handleProposeWeight} className="space-y-3 pt-3 border-t border-black/[0.08] dark:border-white/[0.08]">
             <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label htmlFor="rw-key" className="block text-xs text-slate-400 mb-1">
+                <label htmlFor="rw-key" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Rule Key
                 </label>
                 <input
@@ -320,11 +462,11 @@ export function LearningJournalView({
                   type="text"
                   value={ruleKey}
                   onChange={(e) => setRuleKey(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </div>
               <div>
-                <label htmlFor="rw-delta" className="block text-xs text-slate-400 mb-1">
+                <label htmlFor="rw-delta" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Proposed Delta
                 </label>
                 <input
@@ -333,11 +475,11 @@ export function LearningJournalView({
                   step="0.05"
                   value={proposedDelta}
                   onChange={(e) => setProposedDelta(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </div>
               <div>
-                <label htmlFor="rw-samples" className="block text-xs text-slate-400 mb-1">
+                <label htmlFor="rw-samples" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Observed Samples
                 </label>
                 <input
@@ -345,11 +487,11 @@ export function LearningJournalView({
                   type="number"
                   value={evidenceCount}
                   onChange={(e) => setEvidenceCount(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </div>
               <div>
-                <label htmlFor="rw-min" className="block text-xs text-slate-400 mb-1">
+                <label htmlFor="rw-min" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                   Min Required
                 </label>
                 <input
@@ -358,12 +500,12 @@ export function LearningJournalView({
                   min={15}
                   value={minSamples}
                   onChange={(e) => setMinSamples(e.target.value)}
-                  className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+                  className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
                 />
               </div>
             </div>
             <div>
-              <label htmlFor="rw-rationale" className="block text-xs text-slate-400 mb-1">
+              <label htmlFor="rw-rationale" className="block text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mb-1">
                 Rationale
               </label>
               <input
@@ -371,17 +513,17 @@ export function LearningJournalView({
                 type="text"
                 value={rationale}
                 onChange={(e) => setRationale(e.target.value)}
-                className="w-full bg-[#070b12] border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-slate-100"
+                className="w-full ac-surface-muted rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
               />
             </div>
             <button
               type="submit"
-              className="px-3 py-1.5 rounded-md text-xs font-medium bg-amber-500/12 text-amber-200 border border-amber-500/40 hover:bg-amber-500/20 cursor-pointer"
+              className="ac-glass-btn px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
             >
               Evaluate Weight Proposal
             </button>
             {weightFeedback && (
-              <div className="text-xs font-mono text-cyan-300" role="status">
+              <div className="text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]" role="status">
                 {weightFeedback}
               </div>
             )}
@@ -390,15 +532,17 @@ export function LearningJournalView({
       </div>
 
       {/* Trade Ledger Table */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-3">
+      <section className="ac-surface rounded-2xl p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-sm font-semibold text-slate-200">Trade Attribution Ledger</h3>
-          <div className="flex flex-wrap gap-1 p-1 rounded bg-[#070b12] border border-slate-800">
+          <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">Trade Attribution Ledger</h3>
+          <div className="ac-segmented flex flex-wrap gap-1">
             <button
               type="button"
               onClick={() => setFilterQuad('ALL')}
-              className={`px-2.5 py-1 rounded text-xs cursor-pointer ${
-                filterQuad === 'ALL' ? 'bg-cyan-500/15 text-cyan-200' : 'text-slate-400'
+              className={`ac-segmented-item px-2.5 py-1 text-xs cursor-pointer ${
+                filterQuad === 'ALL'
+                  ? 'ac-segmented-item-active font-medium'
+                  : 'text-[#646D67] dark:text-[#8E9892]'
               }`}
             >
               All ({trades.length})
@@ -408,8 +552,10 @@ export function LearningJournalView({
                 key={q.id}
                 type="button"
                 onClick={() => setFilterQuad(q.id)}
-                className={`px-2.5 py-1 rounded text-xs cursor-pointer ${
-                  filterQuad === q.id ? 'bg-cyan-500/15 text-cyan-200' : 'text-slate-400'
+                className={`ac-segmented-item px-2.5 py-1 text-xs cursor-pointer ${
+                  filterQuad === q.id
+                    ? 'ac-segmented-item-active font-medium'
+                    : 'text-[#646D67] dark:text-[#8E9892]'
                 }`}
               >
                 {q.label} ({stats.quadrants[q.id] ?? 0})
@@ -421,7 +567,7 @@ export function LearningJournalView({
         <div className="overflow-x-auto">
           <table className="w-full text-xs font-mono tabular-nums">
             <thead>
-              <tr className="text-slate-400 border-b border-slate-800">
+              <tr className="text-[#646D67] dark:text-[#8E9892] border-b border-black/[0.08] dark:border-white/[0.08]">
                 <th className="py-2 text-left font-medium">Symbol</th>
                 <th className="py-2 text-left font-medium">Killzone</th>
                 <th className="py-2 text-left font-medium">Quadrant</th>
@@ -429,24 +575,24 @@ export function LearningJournalView({
                 <th className="py-2 text-left font-medium pl-4">Failure Tags / Notes</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800/60">
+            <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
               {visibleTrades.length === 0 ? (
                 <tr>
-                  <td colSpan={5} className="py-4 text-center text-slate-500">
+                  <td colSpan={5} className="py-4 text-center text-[#646D67] dark:text-[#8E9892]">
                     No trades recorded in this attribution quadrant yet.
                   </td>
                 </tr>
               ) : (
                 visibleTrades.map((t) => (
                   <tr key={t.id}>
-                    <td className="py-2 text-slate-100">{t.symbol}</td>
-                    <td className="py-2 text-slate-400">{t.sessionKillzone}</td>
-                    <td className="py-2 text-cyan-300">{t.quadrant}</td>
-                    <td className={`py-2 text-right ${t.rMultiple >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                    <td className="py-2 text-[#161B18] dark:text-[#E8ECE9] font-medium">{t.symbol}</td>
+                    <td className="py-2 text-[#646D67] dark:text-[#8E9892]">{t.sessionKillzone}</td>
+                    <td className="py-2 text-[#2A8556] dark:text-[#5DBE8A]">{t.quadrant}</td>
+                    <td className={`py-2 text-right ${t.rMultiple >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}`}>
                       {t.rMultiple >= 0 ? '+' : ''}
                       {t.rMultiple.toFixed(2)}R
                     </td>
-                    <td className="py-2 pl-4 text-slate-300">
+                    <td className="py-2 pl-4 text-[#646D67] dark:text-[#8E9892]">
                       {t.failureTags.length > 0 ? `${t.failureTags.join(', ')} — ` : ''}
                       {t.notes}
                     </td>
@@ -456,6 +602,90 @@ export function LearningJournalView({
             </tbody>
           </table>
         </div>
+      </section>
+
+      {/* IPDA Per-Asset Tracked Dossiers & Learned Lessons */}
+      <section
+        data-testid="journal-ipda-dossiers"
+        className="ac-surface rounded-2xl p-5 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
+          <div>
+            <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+              IPDA Tracked Asset Dossiers &amp; Post-Outcome Lessons
+            </h3>
+            <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+              Persistent Smart Money history, TP/SL outcome audits, and learned algorithmic lessons per symbol (including Deriv V75).
+            </p>
+          </div>
+          {assetVerifyNote && (
+            <span className="text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]" role="status">
+              {assetVerifyNote}
+            </span>
+          )}
+        </div>
+
+        {assetDossiers.length === 0 ? (
+          <div className="text-xs font-mono text-[#646D67] dark:text-[#8E9892] py-3">
+            No asset dossiers recorded yet. Analyze or log a setup in the ICT + DexterLab tab to initialize persistent IPDA tracking.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {assetDossiers.map((dossier) => (
+              <div
+                key={dossier.symbol}
+                className="ac-surface-muted p-4 rounded-xl space-y-2.5 text-xs font-mono"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[#2A8556] dark:text-[#5DBE8A] font-semibold">{dossier.symbol}</span>
+                    <span className="text-[#646D67] dark:text-[#8E9892] ml-2">
+                      ({dossier.analyses.length} analyses · Last {dossier.lastKnownPrice ?? 'n/a'})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={verifyingAsset === dossier.symbol}
+                    onClick={() => void handleVerifyAssetInJournal(dossier.symbol)}
+                    className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-full disabled:opacity-50 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${verifyingAsset === dossier.symbol ? 'animate-spin' : ''}`} aria-hidden="true" />
+                    {verifyingAsset === dossier.symbol ? 'Verifying...' : 'Verify & Sync'}
+                  </button>
+                </div>
+
+                <div className="text-[#161B18] dark:text-[#E8ECE9] leading-relaxed">
+                  {dossier.dominantSmartMoneyThesis}
+                </div>
+
+                <div
+                  className={`text-[11px] font-semibold ${
+                    dossier.currentIpdaAlignment === 'IN_LINE_WITH_ANALYSIS'
+                      ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                      : dossier.currentIpdaAlignment === 'PARTIAL_RETRACTION'
+                        ? 'text-amber-500'
+                        : 'text-rose-500'
+                  }`}
+                >
+                  {dossier.currentIpdaAlignment}
+                </div>
+
+                {dossier.lessonsLearned.length > 0 && (
+                  <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] space-y-1">
+                    <div className="text-[11px] text-[#646D67] dark:text-[#8E9892] uppercase tracking-wider">
+                      Learned Lessons
+                    </div>
+                    {dossier.lessonsLearned.slice(0, 3).map((lesson, idx) => (
+                      <div key={idx} className="text-[#161B18] dark:text-[#E8ECE9]">
+                        • {lesson}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

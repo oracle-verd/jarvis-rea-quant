@@ -56,25 +56,27 @@ export function VoiceConsole({
   return (
     <section
       data-testid="voice-console"
-      className="p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4"
+      className="ac-surface rounded-2xl p-4 sm:p-5 space-y-4"
     >
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div className="flex items-center gap-4">
-          <Mark57HoloCanvas
-            mode={holoMode}
-            accent={accent}
-            voiceStatus={voiceStatus}
-            micLevel={micLevel}
-            speakerLevel={speakerLevel}
-            liveOutputTranscript={liveOutputTranscript}
-          />
+          <div className="rounded-xl bg-[#0B100E] p-1 border border-white/[0.10] shrink-0">
+            <Mark57HoloCanvas
+              mode={holoMode}
+              accent={accent}
+              voiceStatus={voiceStatus}
+              micLevel={micLevel}
+              speakerLevel={speakerLevel}
+              liveOutputTranscript={liveOutputTranscript}
+            />
+          </div>
 
           <div className="space-y-2">
             <div>
-              <h3 className="text-sm font-semibold text-slate-100">
+              <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
                 JARVIS Mark-LVII Live Voice &amp; Holo Core
               </h3>
-              <p className="text-xs text-slate-400 mt-0.5 font-mono">
+              <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5 font-mono">
                 {isLive
                   ? speakerLevel > 0.05
                     ? 'JARVIS speaking · Viseme lip-sync active'
@@ -89,48 +91,33 @@ export function VoiceConsole({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-2">
               <div
                 role="group"
                 aria-label="Hologram visual mode"
-                className="inline-flex rounded-md border border-slate-800 bg-[#070b12] p-0.5"
+                className="ac-segmented inline-flex items-center gap-0.5"
               >
-                <button
-                  type="button"
-                  onClick={() => setHoloMode('merged')}
-                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
-                    holoMode === 'merged'
-                      ? 'bg-slate-800 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Merged Core
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHoloMode('reactor')}
-                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
-                    holoMode === 'reactor'
-                      ? 'bg-slate-800 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Reactor Core
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setHoloMode('avatar')}
-                  className={`px-2.5 py-1 text-[11px] font-mono rounded cursor-pointer whitespace-nowrap transition-colors ${
-                    holoMode === 'avatar'
-                      ? 'bg-slate-800 text-cyan-200'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  Holo Avatar
-                </button>
+                {(['merged', 'reactor', 'avatar'] as const).map((modeOpt) => (
+                  <button
+                    key={modeOpt}
+                    type="button"
+                    onClick={() => setHoloMode(modeOpt)}
+                    className={`ac-segmented-item px-2.5 py-1 text-[11px] font-mono cursor-pointer whitespace-nowrap ${
+                      holoMode === modeOpt
+                        ? 'ac-segmented-item-active font-medium'
+                        : 'text-[#646D67] dark:text-[#8E9892]'
+                    }`}
+                  >
+                    {modeOpt === 'merged'
+                      ? 'Merged Core'
+                      : modeOpt === 'reactor'
+                        ? 'Reactor Core'
+                        : 'Holo Avatar'}
+                  </button>
+                ))}
               </div>
 
-              <span className="text-[11px] font-mono text-slate-500 tabular-nums pl-1">
+              <span className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] tabular-nums pl-1">
                 MIC {(micLevel * 100).toFixed(0)}% · SPK {(speakerLevel * 100).toFixed(0)}%
               </span>
             </div>
@@ -147,7 +134,7 @@ export function VoiceConsole({
               value={voiceName}
               disabled={isLive || isConnecting}
               onChange={(e) => onVoiceNameChange(e.target.value as JarvisVoiceName)}
-              className="bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-2 text-xs font-mono text-slate-100 disabled:opacity-50"
+              className="ac-surface-muted rounded-lg px-2.5 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] disabled:opacity-50"
             >
               {VOICE_PROFILES.map((v) => (
                 <option key={v.id} value={v.id}>
@@ -157,33 +144,21 @@ export function VoiceConsole({
             </select>
           </div>
 
-          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
-            <input
-              type="checkbox"
-              checked={echoGuard}
-              onChange={onToggleEchoGuard}
-            />
-            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+          <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-2 rounded-lg ac-surface-muted cursor-pointer whitespace-nowrap">
+            <input type="checkbox" checked={echoGuard} onChange={onToggleEchoGuard} />
+            <ShieldCheck className="w-3.5 h-3.5 text-[#5DBE8A]" aria-hidden="true" />
             Echo Guard
           </label>
 
-          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
-            <input
-              type="checkbox"
-              checked={wakeWordEnabled}
-              onChange={onToggleWakeWord}
-            />
-            <Ear className={`w-3.5 h-3.5 ${wakeStatus === 'listening' ? 'text-cyan-300' : 'text-slate-400'}`} aria-hidden="true" />
+          <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-2 rounded-lg ac-surface-muted cursor-pointer whitespace-nowrap">
+            <input type="checkbox" checked={wakeWordEnabled} onChange={onToggleWakeWord} />
+            <Ear className={`w-3.5 h-3.5 ${wakeStatus === 'listening' ? 'text-[#5DBE8A]' : 'text-[#646D67]'}`} aria-hidden="true" />
             Hey JARVIS
           </label>
 
-          <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 px-2.5 py-2 rounded-md border border-slate-800 bg-[#070b12] cursor-pointer whitespace-nowrap">
-            <input
-              type="checkbox"
-              checked={autoSpeakReplies}
-              onChange={onToggleAutoSpeak}
-            />
-            <Volume2 className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+          <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-2 rounded-lg ac-surface-muted cursor-pointer whitespace-nowrap">
+            <input type="checkbox" checked={autoSpeakReplies} onChange={onToggleAutoSpeak} />
+            <Volume2 className="w-3.5 h-3.5 text-[#5DBE8A]" aria-hidden="true" />
             Auto-Speak
           </label>
 
@@ -191,13 +166,9 @@ export function VoiceConsole({
             <button
               type="button"
               onClick={onToggleMute}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-medium border cursor-pointer whitespace-nowrap ${
-                muted
-                  ? 'bg-amber-500/15 border-amber-500/45 text-amber-200'
-                  : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
-              }`}
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap"
             >
-              {muted ? <MicOff className="w-3.5 h-3.5" aria-hidden="true" /> : <Mic className="w-3.5 h-3.5" aria-hidden="true" />}
+              {muted ? <MicOff className="w-3.5 h-3.5 text-amber-500" aria-hidden="true" /> : <Mic className="w-3.5 h-3.5" aria-hidden="true" />}
               {muted ? 'Unmute Mic' : 'Mute Mic'}
             </button>
           )}
@@ -206,7 +177,7 @@ export function VoiceConsole({
             <button
               type="button"
               onClick={onStopVoice}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/45 hover:bg-rose-500/25 cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium bg-rose-500/15 text-rose-500 dark:text-rose-200 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer whitespace-nowrap"
             >
               <PhoneOff className="w-3.5 h-3.5" aria-hidden="true" />
               End Voice Link
@@ -215,7 +186,7 @@ export function VoiceConsole({
             <button
               type="button"
               onClick={onStartVoice}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/45 hover:bg-cyan-500/25 cursor-pointer whitespace-nowrap"
+              className="ac-primary-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap"
             >
               <Mic className="w-3.5 h-3.5" aria-hidden="true" />
               Start Voice Link
@@ -225,16 +196,16 @@ export function VoiceConsole({
       </div>
 
       {(liveInputTranscript || liveOutputTranscript) && (
-        <div className="p-3 rounded bg-[#070b12] border border-slate-800/80 space-y-1.5 text-xs font-mono">
+        <div className="p-3 rounded-xl ac-surface-muted space-y-1.5 text-xs font-mono">
           {liveInputTranscript && (
-            <div className="text-sky-300">
-              <span className="text-slate-500 mr-2">YOU:</span>
+            <div className="text-sky-600 dark:text-sky-300">
+              <span className="text-[#646D67] dark:text-[#8E9892] mr-2">YOU:</span>
               {liveInputTranscript}
             </div>
           )}
           {liveOutputTranscript && (
-            <div className="text-cyan-200">
-              <span className="text-slate-500 mr-2">JARVIS:</span>
+            <div className="text-[#2A8556] dark:text-[#5DBE8A]">
+              <span className="text-[#646D67] dark:text-[#8E9892] mr-2">JARVIS:</span>
               {liveOutputTranscript}
             </div>
           )}
@@ -244,7 +215,7 @@ export function VoiceConsole({
       {voiceError && (
         <div
           role="alert"
-          className="p-3 rounded bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-200 flex flex-wrap items-center justify-between gap-3"
+          className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-500 dark:text-rose-200 flex flex-wrap items-center justify-between gap-3"
         >
           <span>{voiceError}</span>
           {typeof window !== 'undefined' && (
@@ -252,7 +223,7 @@ export function VoiceConsole({
               href={window.location.href}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-cyan-500/15 border border-cyan-500/45 text-cyan-200 hover:bg-cyan-500/25 whitespace-nowrap shrink-0"
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full whitespace-nowrap shrink-0"
             >
               <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
               Open in New Tab

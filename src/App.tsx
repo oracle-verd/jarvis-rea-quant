@@ -1,26 +1,36 @@
 import { useCallback, useEffect, useState } from 'react';
 import { AutomationMemoryView } from './components/AutomationMemoryView';
+import { BacktestTrainingView } from './components/BacktestTrainingView';
 import { CoreCommandView } from './components/CoreCommandView';
 import { HomeLandingView } from './components/HomeLandingView';
 import { IctDexterView } from './components/IctDexterView';
 import { LearningJournalView } from './components/LearningJournalView';
 import { ReLabView } from './components/ReLabView';
+import { ScannerDeskView } from './components/ScannerDeskView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { VoiceConsole } from './components/VoiceConsole';
 import {
   AppBootstrapPayload,
   ArtifactSummary,
+  BrokerAdapterEnvStatus,
+  BrokerAdapterId,
   EvidenceReportItem,
   HostTelemetrySnapshot,
   JarvisMode,
   JournalPayload,
   JournalStats,
   NavSection,
+  ReadinessStepState,
   RebuiltAppSummary,
+  ThemeMode,
+  TradingWorkspace,
+  WorkspaceCapitalMetrics,
   WorkspaceState,
+  WorkspaceSummaryItem,
 } from './components/types';
 import { IctVoiceDirective, useJarvisVoice } from './hooks/useJarvisVoice';
+import { BacktestResult } from './lib/backtestEngine';
 import { getNyKillzoneStatus } from './lib/ictDexter';
 import { RuleWeightRecord, TradeRecord } from './lib/learningJournal';
 import { MARK57_ACCENTS, Mark57AccentId } from './lib/mark57Protocol';
@@ -41,6 +51,7 @@ const EMPTY_STATS: JournalStats = {
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('home');
+  const [themeMode, setThemeMode] = useState<ThemeMode>('dark');
   const [accentId, setAccentId] = useState<Mark57AccentId>('cyan');
   const [workspaceState, setWorkspaceState] = useState<WorkspaceState>({
     activeMode: 'CORE',
@@ -48,6 +59,11 @@ export default function App() {
     maxRiskPct: 1.0,
     commandHistory: [],
   });
+  const [activeWorkspace, setActiveWorkspace] = useState<TradingWorkspace | null>(null);
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummaryItem[]>([]);
+  const [capitalMetrics, setCapitalMetrics] = useState<WorkspaceCapitalMetrics | null>(null);
+  const [brokerEnvStatus, setBrokerEnvStatus] = useState<BrokerAdapterEnvStatus[]>([]);
+  const [latestBacktest, setLatestBacktest] = useState<(BacktestResult & { dataSource?: string }) | null>(null);
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
   const [reports, setReports] = useState<EvidenceReportItem[]>([]);
   const [rebuiltApps, setRebuiltApps] = useState<RebuiltAppSummary[]>([]);
@@ -61,6 +77,10 @@ export default function App() {
   const [ictDirective, setIctDirective] = useState<{ nonce: number; directive: IctVoiceDirective } | null>(null);
 
   const activeAccent = MARK57_ACCENTS.find((a) => a.id === accentId) ?? MARK57_ACCENTS[0];
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', themeMode === 'dark');
+  }, [themeMode]);
 
   const handleVoiceStateSync = useCallback((state: WorkspaceState) => {
     setWorkspaceState(state);
@@ -120,10 +140,42 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [refreshTelemetry]);
 
+  const refreshWorkspaceState = useCallback(async () => {
+    const [wsResp, btResp, journalResp] = await Promise.all([
+      fetch('/api/workspaces'),
+      fetch('/api/backtest/state'),
+      fetch('/api/journal'),
+    ]);
+    if (wsResp.ok) {
+      const wsData = await wsResp.json();
+      if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
+      if (wsData.workspaces) setWorkspaces(wsData.workspaces);
+      if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
+      if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
+    }
+    if (btResp.ok) {
+      const btData = await btResp.json();
+      if (btData.latestBacktest !== undefined) {
+        setLatestBacktest(btData.latestBacktest);
+      }
+      if (btData.ruleWeights) {
+        setRuleWeights(btData.ruleWeights);
+      }
+    }
+    if (journalResp.ok) {
+      const jData = (await journalResp.json()) as JournalPayload;
+      setTrades(jData.trades);
+      setRuleWeights(jData.ruleWeights);
+      setJournalStats(jData.stats);
+    }
+  }, []);
+
   useEffect(() => {
     async function loadAll() {
-      const [stateResp, logsResp, journalResp] = await Promise.all([
+      const [stateResp, wsResp, btResp, logsResp, journalResp] = await Promise.all([
         fetch('/api/state'),
+        fetch('/api/workspaces'),
+        fetch('/api/backtest/state'),
         fetch('/api/rea/logs'),
         fetch('/api/journal'),
       ]);
@@ -138,6 +190,26 @@ export default function App() {
         if (boot.telemetry) {
           setTelemetry(boot.telemetry);
         }
+        if (boot.activeWorkspace) {
+          setActiveWorkspace(boot.activeWorkspace);
+        }
+        if (boot.workspaces) {
+          setWorkspaces(boot.workspaces);
+        }
+        if (boot.capitalMetrics) {
+          setCapitalMetrics(boot.capitalMetrics);
+        }
+      }
+      if (wsResp.ok) {
+        const wsData = await wsResp.json();
+        if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
+        if (wsData.workspaces) setWorkspaces(wsData.workspaces);
+        if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
+        if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
+      }
+      if (btResp.ok) {
+        const btData = await btResp.json();
+        if (btData.latestBacktest) setLatestBacktest(btData.latestBacktest);
       }
       if (logsResp.ok) {
         const logData = await logsResp.json();
@@ -152,6 +224,96 @@ export default function App() {
     }
     void loadAll();
   }, []);
+
+  async function handleSwitchWorkspace(workspaceId: string) {
+    const resp = await fetch('/api/workspaces/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ workspaceId }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.activeWorkspace) setActiveWorkspace(data.activeWorkspace);
+      if (data.workspaces) setWorkspaces(data.workspaces);
+      if (data.capitalMetrics) setCapitalMetrics(data.capitalMetrics);
+      if (data.trades) setTrades(data.trades);
+      if (data.ruleWeights) setRuleWeights(data.ruleWeights);
+      if (data.stats) setJournalStats(data.stats);
+    }
+  }
+
+  async function handleCreateWorkspace(payload: {
+    name: string;
+    startingCapitalUsd: number;
+    maxRiskPct: number;
+  }) {
+    const resp = await fetch('/api/workspaces/create', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.activeWorkspace) setActiveWorkspace(data.activeWorkspace);
+      if (data.workspaces) setWorkspaces(data.workspaces);
+      if (data.capitalMetrics) setCapitalMetrics(data.capitalMetrics);
+      if (data.trades) setTrades(data.trades);
+      if (data.ruleWeights) setRuleWeights(data.ruleWeights);
+      if (data.stats) setJournalStats(data.stats);
+    }
+  }
+
+  async function handleToggleReadinessStep(stepId: ReadinessStepState['id']) {
+    const resp = await fetch('/api/readiness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stepId }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.activeWorkspace) setActiveWorkspace(data.activeWorkspace);
+    }
+  }
+
+  async function handleAutoVerifyAllReadiness() {
+    const resp = await fetch('/api/readiness', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ autoVerifyAll: true }),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.activeWorkspace) setActiveWorkspace(data.activeWorkspace);
+    }
+  }
+
+  async function handleUpdateBrokerGuard(payload: {
+    adapter?: BrokerAdapterId;
+    orderRoutingEnabled?: boolean;
+    lockToPaperOnly?: boolean;
+  }) {
+    const resp = await fetch('/api/broker-guard', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      if (data.activeWorkspace) setActiveWorkspace(data.activeWorkspace);
+      if (data.brokerEnvStatus) setBrokerEnvStatus(data.brokerEnvStatus);
+    }
+  }
+
+  function handleOpenAssetInIctDesk(symbol: string) {
+    setActiveSection('ict');
+    setIctDirective({
+      nonce: Date.now(),
+      directive: {
+        type: 'ict_navigate',
+        symbol,
+      },
+    });
+  }
 
   async function handleSwitchMode(mode: JarvisMode) {
     const resp = await fetch('/api/mode', {
@@ -215,11 +377,17 @@ export default function App() {
     }
   }
 
+  const effectiveMaxRiskPct = activeWorkspace?.maxRiskPct ?? workspaceState.maxRiskPct;
+
   return (
-    <div className="min-h-screen bg-[#070b12] text-slate-100 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#F7F8F7] dark:bg-[#0E1310] text-[#161B18] dark:text-[#E8ECE9] flex flex-col lg:flex-row transition-colors duration-200">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
+        activeWorkspace={activeWorkspace}
+        workspaces={workspaces}
+        onSwitchWorkspace={handleSwitchWorkspace}
+        onCreateWorkspace={handleCreateWorkspace}
         artifactsCount={artifacts.length}
         logsCount={reports.length}
         totalTrades={journalStats.totalTrades}
@@ -232,8 +400,11 @@ export default function App() {
         <TopBar
           activeSection={activeSection}
           activeMode={workspaceState.activeMode}
+          workspaceName={activeWorkspace?.name ?? '$100k Prop Eval'}
+          themeMode={themeMode}
+          onChangeTheme={setThemeMode}
           sandboxVerified={workspaceState.sandboxVerified}
-          maxRiskPct={workspaceState.maxRiskPct}
+          maxRiskPct={effectiveMaxRiskPct}
           nyTime={nyClock.nyTime}
           killzone={nyClock.killzone}
           onToggleSandbox={handleToggleSandbox}
@@ -242,17 +413,22 @@ export default function App() {
           onToggleVoice={handleToggleTopBarVoice}
         />
 
-        <main className="flex-1 p-5 md:p-6 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-5 md:p-6 max-w-[1440px] w-full mx-auto">
           {activeSection === 'home' && (
             <HomeLandingView
               activeMode={workspaceState.activeMode}
               sandboxVerified={workspaceState.sandboxVerified}
-              maxRiskPct={workspaceState.maxRiskPct}
+              maxRiskPct={effectiveMaxRiskPct}
               nyClock={nyClock}
               artifacts={artifacts}
               logsCount={reports.length}
               rebuiltApps={rebuiltApps}
               journalStats={journalStats}
+              trades={trades}
+              activeWorkspace={activeWorkspace}
+              capitalMetrics={capitalMetrics}
+              brokerEnvStatus={brokerEnvStatus}
+              latestBacktest={latestBacktest}
               telemetry={telemetry}
               commandHistory={workspaceState.commandHistory}
               accentId={accentId}
@@ -261,6 +437,9 @@ export default function App() {
               onNavigate={setActiveSection}
               onSwitchMode={handleSwitchMode}
               onSendCommand={handleSendCommand}
+              onToggleReadinessStep={handleToggleReadinessStep}
+              onAutoVerifyAllReadiness={handleAutoVerifyAllReadiness}
+              onUpdateBrokerGuard={handleUpdateBrokerGuard}
               voiceStatus={voice.voiceStatus}
               voiceName={voice.voiceName}
               onVoiceNameChange={voice.setVoiceName}
@@ -283,11 +462,71 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'scanner' && (
+            <ScannerDeskView
+              activeWorkspace={activeWorkspace}
+              capitalMetrics={capitalMetrics}
+              brokerEnvStatus={brokerEnvStatus}
+              onRefreshWorkspaceState={refreshWorkspaceState}
+              onOpenAssetInIctDesk={handleOpenAssetInIctDesk}
+              onToggleReadinessStep={handleToggleReadinessStep}
+              onAutoVerifyAllReadiness={handleAutoVerifyAllReadiness}
+              onUpdateBrokerGuard={handleUpdateBrokerGuard}
+            />
+          )}
+
+          {activeSection === 'ict' && (
+            <IctDexterView
+              nyTime={nyClock.nyTime}
+              themeMode={themeMode}
+              voiceStatus={voice.voiceStatus}
+              voiceLinkMode={voice.voiceLinkMode}
+              muted={voice.muted}
+              onToggleMute={() => voice.setMuted((m) => !m)}
+              liveInputTranscript={voice.liveInputTranscript}
+              liveOutputTranscript={voice.liveOutputTranscript}
+              voiceError={voice.voiceError}
+              onStartMicVoice={() => void voice.startVoiceSession()}
+              onStartAudioCoPilot={() => void voice.startAudioCoPilotSession()}
+              onStopVoice={voice.stopVoiceSession}
+              onSendLiveVoiceText={voice.sendLiveVoiceText}
+              onSpeakTextReply={voice.speakTextReply}
+              onSendLiveVisionFrame={voice.sendLiveVisionFrame}
+              ictDirective={ictDirective}
+              onJournalSynced={({ trades: t, ruleWeights: rw, stats: s }) => {
+                setTrades(t);
+                setRuleWeights(rw);
+                setJournalStats(s);
+              }}
+            />
+          )}
+
+          {activeSection === 'backtest' && (
+            <BacktestTrainingView onRefreshWorkspaceState={refreshWorkspaceState} />
+          )}
+
+          {activeSection === 'journal' && (
+            <LearningJournalView
+              trades={trades}
+              ruleWeights={ruleWeights}
+              stats={journalStats}
+              startingCapitalUsd={activeWorkspace?.startingCapitalUsd ?? 100_000}
+              readinessChecklist={activeWorkspace?.readinessChecklist ?? []}
+              onAutoVerifyAllReadiness={handleAutoVerifyAllReadiness}
+              onJournalUpdated={({ trades: t, ruleWeights: rw, stats: s }) => {
+                setTrades(t);
+                setRuleWeights(rw);
+                setJournalStats(s);
+              }}
+              onWeightsUpdated={setRuleWeights}
+            />
+          )}
+
           {activeSection === 'core' && (
             <CoreCommandView
               activeMode={workspaceState.activeMode}
               sandboxVerified={workspaceState.sandboxVerified}
-              maxRiskPct={workspaceState.maxRiskPct}
+              maxRiskPct={effectiveMaxRiskPct}
               artifacts={artifacts}
               logsCount={reports.length}
               journalStats={journalStats}
@@ -335,40 +574,6 @@ export default function App() {
               onArtifactUploaded={setArtifacts}
               onReportCreated={setReports}
               onRebuiltAppCreated={handleRebuiltSync}
-            />
-          )}
-
-          {activeSection === 'ict' && (
-            <IctDexterView
-              nyTime={nyClock.nyTime}
-              voiceStatus={voice.voiceStatus}
-              voiceLinkMode={voice.voiceLinkMode}
-              muted={voice.muted}
-              onToggleMute={() => voice.setMuted((m) => !m)}
-              liveInputTranscript={voice.liveInputTranscript}
-              liveOutputTranscript={voice.liveOutputTranscript}
-              voiceError={voice.voiceError}
-              onStartMicVoice={() => void voice.startVoiceSession()}
-              onStartAudioCoPilot={() => void voice.startAudioCoPilotSession()}
-              onStopVoice={voice.stopVoiceSession}
-              onSendLiveVoiceText={voice.sendLiveVoiceText}
-              onSpeakTextReply={voice.speakTextReply}
-              onSendLiveVisionFrame={voice.sendLiveVisionFrame}
-              ictDirective={ictDirective}
-            />
-          )}
-
-          {activeSection === 'journal' && (
-            <LearningJournalView
-              trades={trades}
-              ruleWeights={ruleWeights}
-              stats={journalStats}
-              onJournalUpdated={({ trades: t, ruleWeights: rw, stats: s }) => {
-                setTrades(t);
-                setRuleWeights(rw);
-                setJournalStats(s);
-              }}
-              onWeightsUpdated={setRuleWeights}
             />
           )}
 

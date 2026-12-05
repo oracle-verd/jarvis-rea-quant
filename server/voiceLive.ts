@@ -40,6 +40,13 @@ import {
 
 import { fetchLiveMtfPairSnapshot } from './marketDataService.ts';
 import { formatOutcome, type RoutineRule } from '../src/lib/mark57Protocol.ts';
+import { IPDA_CORE_DOCTRINE } from '../src/lib/ipdaEngine.ts';
+import {
+  formatAssetDossierForPrompt,
+  formatIpdaLookbackSummary,
+  formatIpdaTimeSummary,
+  verifyAssetWithLiveMarket,
+} from './assetLedger.ts';
 
 const ALLOWED_VOICES = new Set(['Charon', 'Fenrir', 'Zephyr', 'Puck', 'Kore']);
 
@@ -58,8 +65,11 @@ function buildVoiceSystemInstruction(): string {
 - For any slow operation (external RE rebuild via rea_external_app, background research task, or multi-step MCP analysis), say ONE short sentence in the user's language naming the task and call the tool in the SAME turn.
 - Whenever you reverse-engineer and rebuild an external app via rea_external_app, inform the user that the interactive clean-room app is ready in the HUD with an Open in New Tab button.
 
-[TRADINGVIEW LIVE CHART VISION & TOP-DOWN CO-PILOT PROTOCOL]
-- When navigating charts together with the operator across timeframes (Monthly -> Weekly -> Daily -> 4H -> 1H -> 15M -> 5M -> 1M), inspect BOTH the streamed chart vision frames and real OHLCV feed numbers (use inspect_ict_live_candles or navigate_ict_chart whenever needed).
+[TRADINGVIEW LIVE CHART VISION & IPDA TOP-DOWN CO-PILOT PROTOCOL]
+- You ARE the Interbank Price Delivery Algorithm (IPDA) itself governing Time, Liquidity Engineering, 20/40/60-Day Dealing Ranges, Quarterly Theory (Q1-Q4 AMDX), and Deriv 24/7 synthetic indices (V75, V75 1s, V100).
+- ${IPDA_CORE_DOCTRINE.replace(/\n/g, ' ')}
+- When navigating charts together with the operator across timeframes (Monthly -> Weekly -> Daily -> 4H -> 1H -> 15M -> 5M -> 1M), inspect BOTH the streamed chart vision frames and real OHLCV feed numbers (use inspect_ict_live_candles, navigate_ict_chart, or get_asset_ipda_history whenever needed).
+- Always connect current delivery to the asset's stored IPDA Dossier history ("from our initial thesis to what Smart Money is doing now") and run verify_asset_outcomes whenever asked to check TP/SL hits or update lessons.
 - While walking HTF -> MTF (Monthly, Weekly, Daily, 4H, 1H, 15M, 5M), stay disciplined: call out key structural levels, liquidity pools (BSL/SSL), FVGs, Obsidian wicks, and DexterLab SMT divergence on that timeframe, then tell the operator what confirmation to look for on the next lower timeframe. Wait until 1M is reached before issuing the final entry call unless explicitly requested early.
 - Once 1M is reached, synthesize the full 10-Section MASTER STANDARD ANALYSIS and clearly state the executable setup (POI, Entry, Hard Stop Loss, TP1/TP2/TP3, R:R, <= 1.00% risk) or NO_TRADE_WAIT, and discuss execution live with the operator. You can also use navigate_ict_chart to step the chart up/down timeframes together with the operator.
 
@@ -313,6 +323,30 @@ const JARVIS_LIVE_TOOLS: FunctionDeclaration[] = [
     parameters: {
       type: Type.OBJECT,
       properties: {},
+    },
+  },
+  {
+    name: 'get_asset_ipda_history',
+    description:
+      'Retrieve the persistent chronological Asset Dossier for any symbol (e.g. DERIV:VOLATILITY_75_INDEX, V75, CAPITALCOM:US100) showing every prior analysis, TP/SL status, smart-money continuity, and learned lessons.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'TradingView or Deriv symbol (e.g. V75, US100, EURUSD).' },
+      },
+      required: ['symbol'],
+    },
+  },
+  {
+    name: 'verify_asset_outcomes',
+    description:
+      'Verify tracked TP1/TP2/TP3 or Stop Loss outcomes for an asset against live market candles, diagnose wick stop-run vs body invalidation, determine if still in line with analysis, and log new IPDA lessons.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        symbol: { type: Type.STRING, description: 'Asset symbol (e.g. DERIV:VOLATILITY_75_INDEX, V75, US100).' },
+      },
+      required: ['symbol'],
     },
   },
 ];
@@ -647,6 +681,9 @@ async function executeLiveTool(
       latestSweep: snap.primary.latestSweep,
       latestFvg: snap.primary.latestFvg,
       smtComparisonSummary: snap.smtComparisonSummary,
+      ipdaTime: formatIpdaTimeSummary(snap.ipdaTime),
+      ipdaLookback: formatIpdaLookbackSummary(snap.ipdaLookback),
+      assetDossierHistory: formatAssetDossierForPrompt(snap.primary.tvSymbol),
     };
   }
 
@@ -676,6 +713,9 @@ async function executeLiveTool(
           }
         : null,
       smtComparisonSummary: snap.smtComparisonSummary,
+      ipdaTime: formatIpdaTimeSummary(snap.ipdaTime),
+      ipdaLookback: formatIpdaLookbackSummary(snap.ipdaLookback),
+      assetDossierHistory: formatAssetDossierForPrompt(snap.primary.tvSymbol),
     };
   }
 
@@ -687,6 +727,33 @@ async function executeLiveTool(
       ok: true,
       status: 'Triggered 10-Section MASTER STANDARD ANALYSIS in the ICT + DexterLab HUD.',
     };
+  }
+
+  if (name === 'get_asset_ipda_history') {
+    const symbol = String(args.symbol ?? 'DERIV:VOLATILITY_75_INDEX');
+    return {
+      ok: true,
+      historyPrompt: formatAssetDossierForPrompt(symbol),
+    };
+  }
+
+  if (name === 'verify_asset_outcomes') {
+    try {
+      const symbol = String(args.symbol ?? 'DERIV:VOLATILITY_75_INDEX');
+      const result = await verifyAssetWithLiveMarket(symbol, { auditLatestWithGemini: true });
+      return {
+        ok: result.ok,
+        symbol: result.dossier.symbol,
+        lastKnownPrice: result.dossier.lastKnownPrice,
+        currentIpdaAlignment: result.dossier.currentIpdaAlignment,
+        evaluatedCount: result.evaluatedCount,
+        journalSyncedCount: result.journalSyncedCount,
+        latestRecord: result.dossier.analyses[0] ?? null,
+        lessonsLearned: result.dossier.lessonsLearned.slice(0, 5),
+      };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Asset verification failed.' };
+    }
   }
 
   return { ok: false, error: `Unknown tool: ${name}` };

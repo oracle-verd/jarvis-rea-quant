@@ -6,7 +6,7 @@ import {
   sampleTranscriptViseme,
   textToVisemeCodes,
   wrapUntrustedContent,
-} from './mark57Protocol';
+} from './mark57Protocol.ts';
 
 test('textToVisemeCodes handles NFD diacritics, Cyrillic, and plosive consonants', () => {
   const codes = textToVisemeCodes('Merhaba');

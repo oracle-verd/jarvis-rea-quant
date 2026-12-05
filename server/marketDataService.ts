@@ -1,20 +1,41 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { WebSocket } from 'ws';
+import {
+  SCANNER_WATCHLIST,
+  type ScannerAssetSnapshot,
+  scoreScannerAsset,
+} from '../src/lib/backtestEngine.ts';
 import {
   aggregateCandles,
+  analyzeFullTimeframeStructure,
   analyzeIct2022Setup,
   type Bias,
   type Candle,
   computeMarketSnapshotMetrics,
   getCorrelatedSmtSymbol,
   getNyKillzoneStatus,
+  isDerivSyntheticSymbol,
   mapTvSymbolToBinanceTicker,
   mapTvSymbolToYahooTicker,
   type MarketSnapshotMetrics,
   normalizeTradingViewSymbol,
+  resolveTvInterval,
+  type TimeframeIctDossier,
+  TOP_DOWN_SEQUENCE,
 } from '../src/lib/ictDexter.ts';
+import {
+  computeIpdaLookbackMatrix,
+  getIpdaTimeEngineState,
+  type IpdaLookbackMatrix,
+  type IpdaTimeEngineState,
+} from '../src/lib/ipdaEngine.ts';
+import { type RuleWeightRecord } from '../src/lib/learningJournal.ts';
+import { getDataRoot, resolveSafeChildPath } from './store.ts';
 
 export interface LiveFeedResult {
   ok: boolean;
-  source: 'yahoo' | 'binance' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'unavailable';
   tvSymbol: string;
   feedTicker: string;
   timeframe: string;
@@ -34,6 +55,7 @@ export interface LiveFeedResult {
     ce50: number;
     mitigated: boolean;
   } | null;
+  ictDossier: TimeframeIctDossier | null;
   error?: string;
 }
 
@@ -44,6 +66,24 @@ export interface LiveMtfPairSnapshot {
   primary: LiveFeedResult;
   correlated: LiveFeedResult | null;
   smtComparisonSummary: string;
+  ipdaTime: IpdaTimeEngineState;
+  ipdaLookback: IpdaLookbackMatrix | null;
+}
+
+export interface Full8TfTelemetrySnapshot {
+  ok: boolean;
+  symbol: string;
+  correlatedSymbol: string;
+  nyTime: string;
+  killzone: string;
+  ipdaTime: IpdaTimeEngineState;
+  ipdaLookback: IpdaLookbackMatrix | null;
+  feedsByTf: Record<string, LiveFeedResult>;
+  dossiersByTf: Record<string, TimeframeIctDossier>;
+  summaryText: string;
+  simulationCandles: Candle[];
+  simulationTimeframe: string;
+  precision: number;
 }
 
 const CACHE = new Map<string, { expiresAt: number; value: LiveFeedResult }>();
@@ -148,6 +188,7 @@ async function fetchFromBinance(binanceSymbol: string, tvSymbol: string, slot: s
     const candles: Candle[] = rows
       .map((r) => ({
         timestamp: formatNyTimestamp(Number(r[0]), slot),
+        epochMs: Number(r[0]),
         open: Number(r[1]),
         high: Number(r[2]),
         low: Number(r[3]),
@@ -211,6 +252,7 @@ async function fetchFromBybit(binanceSymbol: string, tvSymbol: string, slot: str
       .reverse()
       .map((r) => ({
         timestamp: formatNyTimestamp(Number(r[0]), slot),
+        epochMs: Number(r[0]),
         open: Number(r[1]),
         high: Number(r[2]),
         low: Number(r[3]),
@@ -280,6 +322,7 @@ async function fetchYahooHost(
       if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
       rawCandles.push({
         timestamp: formatNyTimestamp(tsList[i] * 1000, slot),
+        epochMs: tsList[i] * 1000,
         open: o,
         high: h,
         low: l,
@@ -315,8 +358,112 @@ async function fetchFromYahoo(yahooTicker: string, tvSymbol: string, slot: strin
   return null;
 }
 
+function mapSlotToTvWsInterval(slot: string): string {
+  const raw = resolveTvInterval(slot);
+  if (raw === 'M') return '1M';
+  if (raw === 'W') return '1W';
+  if (raw === 'D') return '1D';
+  return raw;
+}
+
+async function fetchFromTradingViewWs(tvSymbol: string, slot: string): Promise<LiveFeedResult | null> {
+  const tvInterval = mapSlotToTvWsInterval(slot);
+  const barCount = slot.toUpperCase() === 'DAILY' || slot.toUpperCase() === 'D' ? 65 : 75;
+
+  return new Promise<LiveFeedResult | null>((resolve) => {
+    let settled = false;
+    const finish = (val: LiveFeedResult | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      resolve(val);
+    };
+
+    const ws = new WebSocket('wss://data.tradingview.com/socket.io/websocket', {
+      headers: {
+        Origin: 'https://www.tradingview.com',
+        'User-Agent': 'Mozilla/5.0',
+      },
+    });
+
+    const timer = setTimeout(() => finish(null), 6500);
+    const frame = (m: string, p: unknown[]) => {
+      const body = JSON.stringify({ m, p });
+      return `~m~${body.length}~m~${body}`;
+    };
+    const session = `cs_jarvis_${Math.random().toString(36).slice(2, 8)}`;
+
+    ws.on('open', () => {
+      ws.send(frame('set_auth_token', ['unauthorized_user_token']));
+      ws.send(frame('chart_create_session', [session, '']));
+      ws.send(
+        frame('resolve_symbol', [
+          session,
+          'sds_sym_1',
+          `=${JSON.stringify({ adjustment: 'splits', symbol: tvSymbol })}`,
+        ]),
+      );
+      ws.send(frame('create_series', [session, 'sds_1', 's1', 'sds_sym_1', tvInterval, barCount, '']));
+    });
+
+    ws.on('message', (buf) => {
+      const parts = buf.toString().split(/~m~\d+~m~/).filter(Boolean);
+      for (const part of parts) {
+        if (!part.startsWith('{')) continue;
+        try {
+          const msg = JSON.parse(part) as {
+            m?: string;
+            p?: Array<Record<string, { s?: Array<{ v?: number[] }> }>>;
+          };
+          if (msg.m === 'timescale_update') {
+            const rows = msg.p?.[1]?.sds_1?.s ?? [];
+            const candles: Candle[] = rows
+              .map((row) => {
+                const v = row.v ?? [];
+                const epochMs = Number(v[0]) * 1000;
+                return {
+                  timestamp: formatNyTimestamp(epochMs, slot),
+                  epochMs,
+                  open: Number(v[1]),
+                  high: Number(v[2]),
+                  low: Number(v[3]),
+                  close: Number(v[4]),
+                  volume: Number(v[5] ?? 0),
+                };
+              })
+              .filter(
+                (c) =>
+                  Number.isFinite(c.open) &&
+                  Number.isFinite(c.high) &&
+                  Number.isFinite(c.low) &&
+                  Number.isFinite(c.close),
+              );
+            if (candles.length >= 5) {
+              finish(finalizeFeedResult('tradingview', tvSymbol, tvSymbol, slot, candles));
+              return;
+            }
+          } else if (msg.m === 'symbol_error' || msg.m === 'series_error') {
+            finish(null);
+            return;
+          }
+        } catch {
+          // Ignore malformed sub-packet
+        }
+      }
+    });
+
+    ws.on('error', () => finish(null));
+    ws.on('close', () => finish(null));
+  });
+}
+
 function finalizeFeedResult(
-  source: 'yahoo' | 'binance',
+  source: 'yahoo' | 'binance' | 'tradingview',
   tvSymbol: string,
   feedTicker: string,
   timeframe: string,
@@ -337,6 +484,7 @@ function finalizeFeedResult(
     htfBias: biasGuess,
     precision,
   });
+  const ictDossier = analyzeFullTimeframeStructure(candles, timeframe, precision);
 
   return {
     ok: true,
@@ -364,6 +512,7 @@ function finalizeFeedResult(
           mitigated: quickIct.activeFvg.mitigated,
         }
       : null,
+    ictDossier,
   };
 }
 
@@ -376,6 +525,15 @@ export async function fetchLiveOhlcvCandles(
   const cached = CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
+  }
+
+  // Deriv synthetic indices (Volatility 75, V75 1s, V100, etc.) stream directly from TradingView's Deriv feed
+  if (isDerivSyntheticSymbol(tvSymbol)) {
+    const tvRes = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);
+    if (tvRes) {
+      CACHE.set(cacheKey, { expiresAt: Date.now() + 15_000, value: tvRes });
+      return tvRes;
+    }
   }
 
   const binanceTicker = mapTvSymbolToBinanceTicker(tvSymbol);
@@ -396,6 +554,13 @@ export async function fetchLiveOhlcvCandles(
     return yahooRes;
   }
 
+  // Universal fallback: TradingView chart WebSocket supports arbitrary symbols
+  const tvFallback = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);
+  if (tvFallback) {
+    CACHE.set(cacheKey, { expiresAt: Date.now() + 20_000, value: tvFallback });
+    return tvFallback;
+  }
+
   return {
     ok: false,
     source: 'unavailable',
@@ -407,6 +572,7 @@ export async function fetchLiveOhlcvCandles(
     metrics: null,
     latestSweep: null,
     latestFvg: null,
+    ictDossier: null,
     error: `Live feed unavailable for ${tvSymbol} (${yahooTicker}) on ${timeframeSlot}. Paste a TradingView screenshot or attach an image directly.`,
   };
 }
@@ -419,11 +585,24 @@ export async function fetchLiveMtfPairSnapshot(
   const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
   const corrSymbol = normalizeTradingViewSymbol(rawCorrelated ?? getCorrelatedSmtSymbol(tvSymbol));
   const ny = getNyKillzoneStatus();
+  const isSynthetic = isDerivSyntheticSymbol(tvSymbol);
+  const ipdaTime = getIpdaTimeEngineState(new Date(), isSynthetic);
 
-  const [primary, correlated] = await Promise.all([
+  const [primary, correlated, dailyRef] = await Promise.all([
     fetchLiveOhlcvCandles(tvSymbol, timeframeSlot),
     corrSymbol && corrSymbol !== tvSymbol ? fetchLiveOhlcvCandles(corrSymbol, timeframeSlot) : Promise.resolve(null),
+    timeframeSlot.toUpperCase() === 'DAILY'
+      ? Promise.resolve(null)
+      : fetchLiveOhlcvCandles(tvSymbol, 'Daily'),
   ]);
+
+  const dailyFeed = timeframeSlot.toUpperCase() === 'DAILY' ? primary : dailyRef;
+  const ipdaLookback =
+    dailyFeed?.ok && dailyFeed.candles.length >= 5
+      ? computeIpdaLookbackMatrix(dailyFeed.candles, dailyFeed.precision)
+      : primary.ok && primary.candles.length >= 5
+        ? computeIpdaLookbackMatrix(primary.candles, primary.precision)
+        : null;
 
   let smtComparisonSummary = 'Correlated asset feed unavailable.';
   if (primary.ok && correlated?.ok && primary.metrics && correlated.metrics) {
@@ -440,5 +619,536 @@ export async function fetchLiveMtfPairSnapshot(
     primary,
     correlated,
     smtComparisonSummary,
+    ipdaTime,
+    ipdaLookback,
   };
 }
+
+export async function fetchFull8TfTelemetrySnapshot(
+  rawSymbol: string,
+  rawCorrelated?: string,
+): Promise<Full8TfTelemetrySnapshot> {
+  const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
+  const corrSymbol = normalizeTradingViewSymbol(rawCorrelated ?? getCorrelatedSmtSymbol(tvSymbol));
+  const ny = getNyKillzoneStatus();
+  const isSynthetic = isDerivSyntheticSymbol(tvSymbol);
+  const ipdaTime = getIpdaTimeEngineState(new Date(), isSynthetic);
+
+  const primaryFeeds = await Promise.all(
+    TOP_DOWN_SEQUENCE.map((slot) => fetchLiveOhlcvCandles(tvSymbol, slot)),
+  );
+  const corr15m =
+    corrSymbol && corrSymbol !== tvSymbol ? await fetchLiveOhlcvCandles(corrSymbol, '15M') : null;
+
+  const feedsByTf: Record<string, LiveFeedResult> = {};
+  const dossiersByTf: Record<string, TimeframeIctDossier> = {};
+  for (let i = 0; i < TOP_DOWN_SEQUENCE.length; i++) {
+    const slot = TOP_DOWN_SEQUENCE[i];
+    const feed = primaryFeeds[i];
+    feedsByTf[slot] = feed;
+    if (feed.ictDossier) {
+      dossiersByTf[slot] = feed.ictDossier;
+    }
+  }
+
+  const dailyFeed = feedsByTf['Daily'];
+  const simFeed =
+    (feedsByTf['5M']?.ok && feedsByTf['5M'].candles.length >= 12 ? feedsByTf['5M'] : null) ??
+    (feedsByTf['15M']?.ok && feedsByTf['15M'].candles.length >= 12 ? feedsByTf['15M'] : null) ??
+    primaryFeeds.find((f) => f.ok && f.candles.length >= 10) ??
+    null;
+
+  const precision = simFeed?.precision ?? dailyFeed?.precision ?? inferPrecision(tvSymbol);
+  const ipdaLookback =
+    dailyFeed?.ok && dailyFeed.candles.length >= 5
+      ? computeIpdaLookbackMatrix(dailyFeed.candles, dailyFeed.precision)
+      : simFeed
+        ? computeIpdaLookbackMatrix(simFeed.candles, simFeed.precision)
+        : null;
+
+  const monthlyDossier = dossiersByTf['Monthly'];
+  const m1Dossier = dossiersByTf['1M'];
+  const m5Dossier = dossiersByTf['5M'];
+
+  const lines: string[] = [
+    `ALGORITHMIC 8-TIMEFRAME TOP-DOWN SCAN (${tvSymbol} | NY ${ny.nyTime} | ${ny.killzone}):`,
+  ];
+  if (monthlyDossier) {
+    const mc = monthlyDossier.currentCandle;
+    lines.push(
+      `MONTHLY CANDLE EXACT OHLC: Open=${mc.open}, High=${mc.high}, Low=${mc.low}, Current=${mc.close}`,
+    );
+  }
+  if (m1Dossier) {
+    lines.push(
+      `1M LIVE PRINT & MICRO-STRUCTURE (Section 9.5): Current=${m1Dossier.currentCandle.close} @ ${m1Dossier.currentCandle.timestamp} | MicroChannel=${m1Dossier.microChannel.direction} (slope=${m1Dossier.microChannel.slopePct}%, localizedMSS=${m1Dossier.microChannel.localizedMssFromExtreme} off ${m1Dossier.microChannel.extremePrice})`,
+    );
+  } else if (m5Dossier) {
+    lines.push(
+      `5M LIVE MICRO-STRUCTURE (Section 9.5 fallback): Current=${m5Dossier.currentCandle.close} | MicroChannel=${m5Dossier.microChannel.direction} (slope=${m5Dossier.microChannel.slopePct}%, localizedMSS=${m5Dossier.microChannel.localizedMssFromExtreme})`,
+    );
+  }
+
+  for (const slot of TOP_DOWN_SEQUENCE) {
+    const d = dossiersByTf[slot];
+    if (d) {
+      lines.push(`- ${d.summaryLine}`);
+    } else {
+      lines.push(`- ${slot}: Live OHLC feed unavailable (rely strictly on attached chart frame if present).`);
+    }
+  }
+
+  if (corr15m?.ok && corr15m.metrics && dossiersByTf['15M']) {
+    const p15 = dossiersByTf['15M'];
+    lines.push(
+      `INTERMARKET SMT REFERENCE (15M): ${tvSymbol} [${p15.metrics.zoneLabel}, ${p15.metrics.positionInRangePct}%, Close=${p15.currentCandle.close}] vs ${corrSymbol} [${corr15m.metrics.zoneLabel}, ${corr15m.metrics.positionInRangePct}%, Close=${corr15m.metrics.lastClose}]`,
+    );
+  } else {
+    lines.push(
+      `INTERMARKET SMT REFERENCE: Correlated SMT chart (${corrSymbol || 'N/A'}) live feed unavailable — evaluate strictly on internal PD arrays & IPDA mechanics unless operator supplied a second-asset chart.`,
+    );
+  }
+
+  return {
+    ok: Object.keys(dossiersByTf).length > 0,
+    symbol: tvSymbol,
+    correlatedSymbol: corrSymbol,
+    nyTime: ny.nyTime,
+    killzone: ny.killzone,
+    ipdaTime,
+    ipdaLookback,
+    feedsByTf,
+    dossiersByTf,
+    summaryText: lines.join('\n'),
+    simulationCandles: simFeed?.candles ?? [],
+    simulationTimeframe: simFeed?.timeframe ?? '5M',
+    precision,
+  };
+}
+
+function mapTvSymbolToDerivTickSymbol(tvSymbol: string): string | null {
+  const upper = normalizeTradingViewSymbol(tvSymbol);
+  if (upper.includes('VOLATILITY_75_1S')) return '1HZ75V';
+  if (upper.includes('VOLATILITY_75')) return 'R_75';
+  if (upper.includes('VOLATILITY_100_1S')) return '1HZ100V';
+  if (upper.includes('VOLATILITY_100')) return 'R_100';
+  if (upper.includes('VOLATILITY_50')) return 'R_50';
+  if (upper.includes('VOLATILITY_25')) return 'R_25';
+  if (upper.includes('VOLATILITY_10')) return 'R_10';
+  return null;
+}
+
+function mapSlotToDerivGranularity(slot: string): number {
+  switch (slot.toUpperCase()) {
+    case '1M':
+    case '1':
+      return 60;
+    case '5M':
+    case '5':
+      return 300;
+    case '15M':
+    case '15':
+      return 900;
+    case '1H':
+    case '60':
+      return 3600;
+    case '4H':
+    case '240':
+      return 14400;
+    case 'DAILY':
+    case 'D':
+    default:
+      return 86400;
+  }
+}
+
+async function fetchExtendedFromDerivWs(
+  tvSymbol: string,
+  slot: string,
+  targetBars: number,
+): Promise<{ source: 'deriv'; candles: Candle[] } | null> {
+  const derivSymbol = mapTvSymbolToDerivTickSymbol(tvSymbol);
+  if (!derivSymbol) return null;
+  const granularity = mapSlotToDerivGranularity(slot);
+  const count = Math.max(50, Math.min(2500, targetBars));
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val: { source: 'deriv'; candles: Candle[] } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      resolve(val);
+    };
+
+    const ws = new WebSocket('wss://ws.derivws.com/websockets/v3?app_id=1089');
+    const timer = setTimeout(() => finish(null), 8500);
+
+    ws.on('open', () => {
+      ws.send(
+        JSON.stringify({
+          ticks_history: derivSymbol,
+          adjust_start_time: 1,
+          count,
+          end: 'latest',
+          granularity,
+          style: 'candles',
+        }),
+      );
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          candles?: Array<{ epoch: number; open: number; high: number; low: number; close: number }>;
+          error?: { message?: string };
+        };
+        if (msg.error) {
+          finish(null);
+          return;
+        }
+        if (Array.isArray(msg.candles) && msg.candles.length >= 20) {
+          const candles: Candle[] = msg.candles
+            .map((c) => {
+              const epochMs = Number(c.epoch) * 1000;
+              return {
+                timestamp: formatNyTimestamp(epochMs, slot),
+                epochMs,
+                open: Number(c.open),
+                high: Number(c.high),
+                low: Number(c.low),
+                close: Number(c.close),
+                volume: 0,
+              };
+            })
+            .filter(
+              (c) =>
+                Number.isFinite(c.open) &&
+                Number.isFinite(c.high) &&
+                Number.isFinite(c.low) &&
+                Number.isFinite(c.close),
+            );
+          finish(candles.length >= 20 ? { source: 'deriv', candles } : null);
+        }
+      } catch {
+        finish(null);
+      }
+    });
+
+    ws.on('error', () => finish(null));
+    ws.on('close', () => finish(null));
+  });
+}
+
+async function fetchExtendedFromBinance(
+  binanceSymbol: string,
+  slot: string,
+  targetBars: number,
+): Promise<{ source: 'binance'; candles: Candle[] } | null> {
+  const interval = mapTimeframeToBinanceInterval(slot);
+  const limit = Math.min(1000, Math.max(100, targetBars));
+  const collected: Candle[] = [];
+  let endTime: number | undefined;
+  const batches = targetBars > 1000 ? 2 : 1;
+
+  for (let b = 0; b < batches; b++) {
+    const qs = new URLSearchParams({
+      symbol: binanceSymbol,
+      interval,
+      limit: String(limit),
+    });
+    if (endTime) qs.set('endTime', String(endTime));
+    const url = `https://api.binance.com/api/v3/klines?${qs.toString()}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 7000);
+    try {
+      const resp = await fetch(url, { signal: ctrl.signal });
+      if (!resp.ok) break;
+      const rows = (await resp.json()) as Array<[number, string, string, string, string, string]>;
+      if (!Array.isArray(rows) || rows.length === 0) break;
+      const batchCandles: Candle[] = rows
+        .map((r) => ({
+          timestamp: formatNyTimestamp(Number(r[0]), slot),
+          epochMs: Number(r[0]),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: Number(r[5]),
+        }))
+        .filter((c) => Number.isFinite(c.open) && Number.isFinite(c.high) && Number.isFinite(c.low) && Number.isFinite(c.close));
+      if (batchCandles.length === 0) break;
+      collected.unshift(...batchCandles);
+      endTime = (batchCandles[0].epochMs ?? Date.now()) - 1;
+    } catch {
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (collected.length < 30) return null;
+  const deduped = Array.from(new Map(collected.map((c) => [c.epochMs ?? c.timestamp, c])).values()).sort(
+    (a, b) => (a.epochMs ?? 0) - (b.epochMs ?? 0),
+  );
+  return { source: 'binance', candles: deduped.slice(-targetBars) };
+}
+
+async function fetchExtendedFromYahoo(
+  yahooTicker: string,
+  slot: string,
+  targetBars: number,
+): Promise<{ source: 'yahoo'; candles: Candle[] } | null> {
+  const upper = slot.toUpperCase();
+  const cfg =
+    upper === 'DAILY' || upper === 'D'
+      ? { interval: '1d', range: '5y', groupSize: 1 }
+      : upper === '4H' || upper === '240'
+        ? { interval: '1h', range: '730d', groupSize: 4 }
+        : upper === '1H' || upper === '60'
+          ? { interval: '1h', range: '730d', groupSize: 1 }
+          : upper === '15M' || upper === '15'
+            ? { interval: '15m', range: '60d', groupSize: 1 }
+            : upper === '5M' || upper === '5'
+              ? { interval: '5m', range: '60d', groupSize: 1 }
+              : { interval: '1m', range: '7d', groupSize: 1 };
+
+  const tickersToTry = [yahooTicker];
+  if (YAHOO_ETF_PROXY[yahooTicker]) tickersToTry.push(YAHOO_ETF_PROXY[yahooTicker]);
+
+  for (const ticker of tickersToTry) {
+    for (const host of ['query2.finance.yahoo.com', 'query1.finance.yahoo.com'] as const) {
+      const url = `https://${host}/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${cfg.interval}&range=${cfg.range}&includePrePost=true`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 9000);
+      try {
+        const resp = await fetch(url, {
+          signal: ctrl.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        });
+        if (!resp.ok) continue;
+        const json = (await resp.json()) as {
+          chart?: {
+            result?: Array<{
+              timestamp?: number[];
+              indicators?: {
+                quote?: Array<{
+                  open?: Array<number | null>;
+                  high?: Array<number | null>;
+                  low?: Array<number | null>;
+                  close?: Array<number | null>;
+                  volume?: Array<number | null>;
+                }>;
+              };
+            }>;
+          };
+        };
+        const result = json.chart?.result?.[0];
+        const tsList = result?.timestamp ?? [];
+        const quote = result?.indicators?.quote?.[0];
+        if (!quote || tsList.length < 20) continue;
+
+        const raw: Candle[] = [];
+        for (let i = 0; i < tsList.length; i++) {
+          const o = quote.open?.[i];
+          const h = quote.high?.[i];
+          const l = quote.low?.[i];
+          const c = quote.close?.[i];
+          const v = quote.volume?.[i];
+          if (o == null || h == null || l == null || c == null) continue;
+          if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
+          raw.push({
+            timestamp: formatNyTimestamp(tsList[i] * 1000, slot),
+            epochMs: tsList[i] * 1000,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: typeof v === 'number' && Number.isFinite(v) ? v : 0,
+          });
+        }
+        const aggregated = cfg.groupSize > 1 ? aggregateCandles(raw, cfg.groupSize) : raw;
+        if (aggregated.length >= 25) {
+          return { source: 'yahoo', candles: aggregated.slice(-targetBars) };
+        }
+      } catch {
+        // Try next host
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+  return null;
+}
+
+export async function fetchExtendedHistoricalCandles(
+  rawSymbol: string,
+  timeframeSlot: string,
+  targetBars = 600,
+): Promise<{
+  ok: boolean;
+  symbol: string;
+  timeframe: string;
+  source: 'yahoo' | 'binance' | 'tradingview' | 'deriv' | 'unavailable';
+  precision: number;
+  candles: Candle[];
+  cached: boolean;
+}> {
+  const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
+  const clampedBars = Math.max(80, Math.min(2500, Math.floor(targetBars)));
+  const datasetsDir = path.resolve(getDataRoot(), 'datasets');
+  fs.mkdirSync(datasetsDir, { recursive: true });
+  const safeFile = `${tvSymbol.replace(/[^a-zA-Z0-9_-]/g, '_')}__${timeframeSlot.toUpperCase().replace(/[^A-Z0-9]/g, '')}.json`;
+  const cachePath = resolveSafeChildPath(datasetsDir, safeFile);
+
+  const ttlMs = timeframeSlot.toUpperCase() === 'DAILY' ? 3_600_000 : 900_000;
+  if (fs.existsSync(cachePath)) {
+    try {
+      const cached = JSON.parse(fs.readFileSync(cachePath, 'utf8')) as {
+        savedAtMs: number;
+        source: 'yahoo' | 'binance' | 'tradingview' | 'deriv';
+        candles: Candle[];
+      };
+      if (
+        cached &&
+        Date.now() - cached.savedAtMs < ttlMs &&
+        Array.isArray(cached.candles) &&
+        cached.candles.length >= Math.min(80, clampedBars)
+      ) {
+        return {
+          ok: true,
+          symbol: tvSymbol,
+          timeframe: timeframeSlot,
+          source: cached.source,
+          precision: inferPrecision(tvSymbol, cached.candles[cached.candles.length - 1]?.close),
+          candles: cached.candles.slice(-clampedBars),
+          cached: true,
+        };
+      }
+    } catch {
+      // Cache corrupt; re-fetch
+    }
+  }
+
+  let fetched:
+    | { source: 'yahoo' | 'binance' | 'tradingview' | 'deriv'; candles: Candle[] }
+    | null = null;
+
+  if (isDerivSyntheticSymbol(tvSymbol)) {
+    fetched = await fetchExtendedFromDerivWs(tvSymbol, timeframeSlot, clampedBars);
+    if (!fetched) {
+      const tvLive = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);
+      if (tvLive?.ok) fetched = { source: 'tradingview', candles: tvLive.candles };
+    }
+  } else {
+    const binTicker = mapTvSymbolToBinanceTicker(tvSymbol);
+    if (binTicker) {
+      fetched = await fetchExtendedFromBinance(binTicker, timeframeSlot, clampedBars);
+    }
+    if (!fetched) {
+      const yahooTicker = mapTvSymbolToYahooTicker(tvSymbol);
+      fetched = await fetchExtendedFromYahoo(yahooTicker, timeframeSlot, clampedBars);
+    }
+    if (!fetched) {
+      const tvLive = await fetchFromTradingViewWs(tvSymbol, timeframeSlot);
+      if (tvLive?.ok) fetched = { source: 'tradingview', candles: tvLive.candles };
+    }
+  }
+
+  if (!fetched || fetched.candles.length < 20) {
+    return {
+      ok: false,
+      symbol: tvSymbol,
+      timeframe: timeframeSlot,
+      source: 'unavailable',
+      precision: inferPrecision(tvSymbol),
+      candles: [],
+      cached: false,
+    };
+  }
+
+  try {
+    fs.writeFileSync(
+      cachePath,
+      JSON.stringify({
+        savedAtMs: Date.now(),
+        source: fetched.source,
+        candles: fetched.candles,
+      }),
+      'utf8',
+    );
+  } catch {
+    // Non-fatal disk cache failure
+  }
+
+  return {
+    ok: true,
+    symbol: tvSymbol,
+    timeframe: timeframeSlot,
+    source: fetched.source,
+    precision: inferPrecision(tvSymbol, fetched.candles[fetched.candles.length - 1]?.close),
+    candles: fetched.candles.slice(-clampedBars),
+    cached: false,
+  };
+}
+
+export async function scanMultiAssetWatchlist(
+  timeframeSlot = '15M',
+  ruleWeights: RuleWeightRecord[] = [],
+): Promise<{
+  ok: boolean;
+  scannedAtUtc: string;
+  nyTime: string;
+  killzone: string;
+  timeframe: string;
+  topSetup: ScannerAssetSnapshot | null;
+  assets: ScannerAssetSnapshot[];
+}> {
+  const ny = getNyKillzoneStatus();
+  const uniqueSymbols = Array.from(
+    new Set([
+      ...SCANNER_WATCHLIST.map((w) => w.symbol),
+      ...SCANNER_WATCHLIST.map((w) => w.correlatedSymbol),
+    ]),
+  );
+
+  const feedEntries = await Promise.all(
+    uniqueSymbols.map(async (sym) => {
+      const feed = await fetchLiveOhlcvCandles(sym, timeframeSlot).catch(() => null);
+      return [sym, feed] as const;
+    }),
+  );
+  const feedMap = new Map<string, LiveFeedResult | null>(feedEntries);
+
+  const assets = SCANNER_WATCHLIST.map((spec) => {
+    const primary = feedMap.get(spec.symbol);
+    const correlated = feedMap.get(spec.correlatedSymbol);
+    return scoreScannerAsset({
+      spec,
+      timeframe: timeframeSlot,
+      source: primary?.ok ? primary.source : 'unavailable',
+      primaryCandles: primary?.candles ?? [],
+      correlatedCandles: correlated?.candles ?? [],
+      ruleWeights,
+      error: primary?.error,
+    });
+  }).sort((a, b) => b.score - a.score);
+
+  const topSetup = assets.find((a) => a.score > 0 && a.lastPrice !== null) ?? assets[0] ?? null;
+
+  return {
+    ok: assets.some((a) => a.lastPrice !== null),
+    scannedAtUtc: new Date().toISOString(),
+    nyTime: ny.nyTime,
+    killzone: ny.killzone,
+    timeframe: timeframeSlot,
+    topSetup,
+    assets,
+  };
+}
+

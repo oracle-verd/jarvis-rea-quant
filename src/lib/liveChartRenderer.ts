@@ -1,8 +1,9 @@
-import { Candle, MarketSnapshotMetrics } from './ictDexter';
+import { type Candle, type MarketSnapshotMetrics, type TimeframeIctDossier } from './ictDexter.ts';
+import { type IpdaLookbackMatrix, type IpdaTimeEngineState } from './ipdaEngine.ts';
 
 export interface LiveFeedPayload {
   ok: boolean;
-  source: 'yahoo' | 'binance' | 'unavailable';
+  source: 'yahoo' | 'binance' | 'tradingview' | 'unavailable';
   tvSymbol: string;
   feedTicker: string;
   timeframe: string;
@@ -22,6 +23,7 @@ export interface LiveFeedPayload {
     ce50: number;
     mitigated: boolean;
   } | null;
+  ictDossier?: TimeframeIctDossier | null;
   error?: string;
 }
 
@@ -32,6 +34,8 @@ export interface LiveMtfPairResponse {
   primary: LiveFeedPayload;
   correlated: LiveFeedPayload | null;
   smtComparisonSummary: string;
+  ipdaTime?: IpdaTimeEngineState;
+  ipdaLookback?: IpdaLookbackMatrix | null;
 }
 
 function drawCandlePane(
@@ -51,16 +55,28 @@ function drawCandlePane(
 
   // Header strip
   ctx.fillStyle = '#0d1421';
-  ctx.fillRect(paneX, paneY, paneW, 34);
+  ctx.fillRect(paneX, paneY, paneW, 38);
   ctx.fillStyle = '#38bdf8';
-  ctx.font = 'bold 13px "JetBrains Mono", monospace';
+  ctx.font = 'bold 12px "JetBrains Mono", monospace';
   const lastStr = feed.metrics ? feed.metrics.lastClose.toFixed(feed.precision) : '—';
   const zoneStr = feed.metrics ? `${feed.metrics.zoneLabel} (${feed.metrics.positionInRangePct}%)` : '';
+  const cisdStr = feed.ictDossier?.cisd.confirmed ? `CISD:${feed.ictDossier.cisd.direction}` : '';
+  const microStr = feed.ictDossier ? `MICRO:${feed.ictDossier.microChannel.direction}` : '';
   ctx.fillText(
-    `${titlePrefix}: ${feed.tvSymbol} (${feed.timeframe})  |  Close: ${lastStr}  ${zoneStr}`,
+    `${titlePrefix}: ${feed.tvSymbol} (${feed.timeframe})  |  Close: ${lastStr}  ${zoneStr}  ${cisdStr}  ${microStr}`,
     paneX + 12,
-    paneY + 21,
+    paneY + 16,
   );
+  if (feed.ictDossier) {
+    const c = feed.ictDossier.currentCandle;
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.fillText(
+      `O:${c.open.toFixed(feed.precision)} H:${c.high.toFixed(feed.precision)} L:${c.low.toFixed(feed.precision)} C:${c.close.toFixed(feed.precision)} | Bias:${feed.ictDossier.bias} | PO3:${feed.ictDossier.po3Phase}`,
+      paneX + 12,
+      paneY + 31,
+    );
+  }
 
   const candles = feed.candles;
   if (!candles || candles.length === 0) {
@@ -72,7 +88,7 @@ function drawCandlePane(
 
   const plotLeft = paneX + 14;
   const plotRight = paneX + paneW - 92;
-  const plotTop = paneY + 46;
+  const plotTop = paneY + 48;
   const plotBottom = paneY + paneH - 28;
   const plotW = Math.max(plotRight - plotLeft, 60);
   const plotH = Math.max(plotBottom - plotTop, 60);
@@ -114,6 +130,67 @@ function drawCandlePane(
     ctx.stroke();
     ctx.fillStyle = '#38bdf8';
     ctx.fillText(`50% ${feed.metrics.equilibrium50.toFixed(feed.precision)}`, plotLeft + 4, eqY - 4);
+    ctx.restore();
+  }
+
+  // Algorithmic ICT Order Blocks & Unicorns/Breakers
+  const activeOb = feed.ictDossier?.orderBlocks.filter((o) => !o.mitigated).slice(-1)[0];
+  if (activeOb) {
+    const yTop = yOf(activeOb.high);
+    const yBot = yOf(activeOb.low);
+    const boxY = Math.min(yTop, yBot);
+    const boxH = Math.max(4, Math.abs(yBot - yTop));
+    ctx.fillStyle = activeOb.direction === 'BULLISH' ? 'rgba(56, 189, 248, 0.10)' : 'rgba(244, 63, 94, 0.10)';
+    ctx.fillRect(plotLeft, boxY, plotW, boxH);
+    ctx.strokeStyle = activeOb.direction === 'BULLISH' ? 'rgba(56, 189, 248, 0.55)' : 'rgba(244, 63, 94, 0.55)';
+    ctx.strokeRect(plotLeft, boxY, plotW, boxH);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.fillText(
+      `OB(${activeOb.direction}) MT:${activeOb.meanThreshold50.toFixed(feed.precision)}`,
+      plotLeft + plotW * 0.48,
+      boxY + 11,
+    );
+  }
+
+  const activeUnicorn = feed.ictDossier?.breakersAndUnicorns.slice(-1)[0];
+  if (activeUnicorn) {
+    const uy = yOf(activeUnicorn.midpoint);
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = '#a855f7';
+    ctx.beginPath();
+    ctx.moveTo(plotLeft, uy);
+    ctx.lineTo(plotRight, uy);
+    ctx.stroke();
+    ctx.fillStyle = '#d8b4fe';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.fillText(
+      `${activeUnicorn.kind} ${activeUnicorn.midpoint.toFixed(feed.precision)}`,
+      plotLeft + 4,
+      uy - 3,
+    );
+    ctx.restore();
+  }
+
+  // Liquidity Pools (EQH / EQL)
+  const pool = feed.ictDossier?.liquidityPools.slice(-1)[0];
+  if (pool) {
+    const py = yOf(pool.level);
+    ctx.save();
+    ctx.setLineDash([2, 3]);
+    ctx.strokeStyle = pool.swept ? '#fbbf24' : '#38bdf8';
+    ctx.beginPath();
+    ctx.moveTo(plotLeft, py);
+    ctx.lineTo(plotRight, py);
+    ctx.stroke();
+    ctx.fillStyle = pool.swept ? '#fbbf24' : '#7dd3fc';
+    ctx.font = '10px "JetBrains Mono", monospace';
+    ctx.fillText(
+      `${pool.kind}@${pool.level.toFixed(feed.precision)}${pool.swept ? '(SWEPT)' : ''}`,
+      plotRight - 140,
+      py - 3,
+    );
     ctx.restore();
   }
 

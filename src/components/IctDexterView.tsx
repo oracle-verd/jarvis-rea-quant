@@ -1,19 +1,24 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   ArrowRight,
+  BookmarkPlus,
   Calculator,
-  Check,
   CheckCircle2,
-  Copy,
   ExternalLink,
+  History,
   ImagePlus,
   Layers,
+  Loader2,
   Mic,
   MicOff,
   PhoneOff,
   Play,
+  RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   TrendingDown,
   TrendingUp,
@@ -26,6 +31,7 @@ import {
   getCorrelatedSmtSymbol,
   getNextTopDownTimeframe,
   IctSetupAnalysis,
+  isDerivSyntheticSymbol,
   isTopDownExecutionReady,
   normalizeTradingViewSymbol,
   SAMPLE_EURUSD_BULLISH_CANDLES,
@@ -34,8 +40,44 @@ import {
   TV_TIMEFRAMES,
   TvTimeframeOption,
 } from '../lib/ictDexter';
+import {
+  type AssetDossier,
+  type AssetDossierSummary,
+  getIpdaTimeEngineState,
+} from '../lib/ipdaEngine';
+import { type RuleWeightRecord, type TradeRecord } from '../lib/learningJournal';
 import { LiveMtfPairResponse, renderLiveFeedChartImage } from '../lib/liveChartRenderer';
+import {
+  type DayTraderBudgetAndRiskResult,
+  deriveQuantBracketFromSetup,
+  type TimeMachineResult,
+} from '../lib/dayTraderQuant';
+import { MasterStandardReport } from './MasterStandardReport';
 import { CapturedChartFrame, TradingViewChartPanel } from './TradingViewChartPanel';
+import { type JournalStats, type ThemeMode } from './types';
+
+interface DayTraderSkillStatusView {
+  installed: boolean;
+  pythonAvailable: boolean;
+  pythonVersion: string | null;
+  skillsCount: number;
+  secConfigured: boolean;
+}
+
+interface DayTraderValidationSuite {
+  timeMachine: TimeMachineResult;
+  riskGate: DayTraderBudgetAndRiskResult;
+  promptDigest: string;
+  bracketLabel?: string;
+}
+
+interface AutoScanProgress {
+  step: number;
+  total: number;
+  timeframe: string;
+  phase: 'WAITING_TV_LOAD' | 'CAPTURING_CHART' | 'RUNNING_REPORT';
+  statusText: string;
+}
 
 interface UploadedFrame {
   id: string;
@@ -72,7 +114,13 @@ interface IctDexterViewProps {
     mimeType: string,
     options?: { contextNote?: string; announce?: boolean },
   ) => boolean;
+  themeMode?: ThemeMode;
   ictDirective?: { nonce: number; directive: IctVoiceDirective } | null;
+  onJournalSynced?: (payload: {
+    trades: TradeRecord[];
+    ruleWeights: RuleWeightRecord[];
+    stats: JournalStats;
+  }) => void;
 }
 
 const TIMEFRAME_OPTIONS = ['Monthly', 'Weekly', 'Daily', '4H', '1H', '15M', '5M', '1M', '30S'];
@@ -92,7 +140,9 @@ export function IctDexterView({
   onSendLiveVoiceText,
   onSpeakTextReply,
   onSendLiveVisionFrame,
+  themeMode = 'dark',
   ictDirective = null,
+  onJournalSynced,
 }: IctDexterViewProps) {
   // TradingView interactive chart + SMT + Live Vision state
   const [tvSymbol, setTvSymbol] = useState('CAPITALCOM:US100');
@@ -132,10 +182,49 @@ export function IctDexterView({
   const [aiReport, setAiReport] = useState<string | null>(null);
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
-  const [copiedReport, setCopiedReport] = useState(false);
+  const [scanProgress, setScanProgress] = useState<AutoScanProgress | null>(null);
+
+  // Persistent Per-Asset IPDA Dossier & TP/SL Outcome Learning state
+  const [dossier, setDossier] = useState<AssetDossier | null>(null);
+  const [allSummaries, setAllSummaries] = useState<AssetDossierSummary[]>([]);
+  const [verifyingOutcomes, setVerifyingOutcomes] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<string | null>(null);
+  const [showLogThesisForm, setShowLogThesisForm] = useState(false);
+  const [thesisBias, setThesisBias] = useState<'BULLISH' | 'BEARISH'>('BULLISH');
+  const [thesisEntry, setThesisEntry] = useState('');
+  const [thesisSl, setThesisSl] = useState('');
+  const [thesisTp1, setThesisTp1] = useState('');
+  const [thesisTp2, setThesisTp2] = useState('');
+  const [thesisNotes, setThesisNotes] = useState('');
+  const [savingThesis, setSavingThesis] = useState(false);
+
+  // jakeschincariol/day-trader-skill Quant Gate, Time Machine & Catalyst Research state
+  const [skillStatus, setSkillStatus] = useState<DayTraderSkillStatusView | null>(null);
+  const [accountBudgetInput, setAccountBudgetInput] = useState('5000');
+  const [dayTraderSuite, setDayTraderSuite] = useState<DayTraderValidationSuite | null>(null);
+  const [simLoading, setSimLoading] = useState(false);
+  const [simError, setSimError] = useState<string | null>(null);
+  const [researchTicker, setResearchTicker] = useState('NVDA');
+  const [researchLoading, setResearchLoading] = useState(false);
+  const [researchResult, setResearchResult] = useState<string | null>(null);
 
   const framesRef = useRef<UploadedFrame[]>(frames);
   framesRef.current = frames;
+  const accountBudgetRef = useRef<string>(accountBudgetInput);
+  accountBudgetRef.current = accountBudgetInput;
+  const simSeqRef = useRef(0);
+  const cancelAutoScanRef = useRef(false);
+  const pixelCapturerRef = useRef<((tfSlot: string) => boolean) | null>(null);
+  const lastLoadedTvKeyRef = useRef<string | null>(null);
+  const tvLoadWaiterRef = useRef<{
+    expectedInterval: string;
+    resolve: () => void;
+  } | null>(null);
+
+  const ipdaTimeLive = useMemo(() => {
+    if (latestLiveSnap?.ipdaTime) return latestLiveSnap.ipdaTime;
+    return getIpdaTimeEngineState(new Date(), isDerivSyntheticSymbol(tvSymbol));
+  }, [latestLiveSnap?.ipdaTime, tvSymbol]);
 
   const isM1Ready = useMemo(
     () => isTopDownExecutionReady(frames.map((f) => f.timeframe)),
@@ -154,9 +243,16 @@ export function IctDexterView({
     customSymbol = symbol,
     customSlBuffer = slBufferInput,
     customTf = timeframe,
+    customPrecision?: number,
   ) {
     setEngineLoading(true);
     setEngineError(null);
+    const derivedPrecision =
+      typeof customPrecision === 'number'
+        ? customPrecision
+        : customSymbol.includes('EUR') || customSymbol.includes('GBP') || customSymbol.includes('AUD')
+          ? 4
+          : 2;
     try {
       const resp = await fetch('/api/ict/analyze-candles', {
         method: 'POST',
@@ -169,7 +265,7 @@ export function IctDexterView({
           anchorHigh: customHigh.trim() ? Number(customHigh) : undefined,
           anchorLow: customLow.trim() ? Number(customLow) : undefined,
           slBuffer: Number(customSlBuffer || 0),
-          precision: customSymbol.includes('EURUSD') ? 4 : 2,
+          precision: derivedPrecision,
         }),
       });
       const data = await resp.json();
@@ -177,11 +273,271 @@ export function IctDexterView({
         setEngineError(data.error ?? 'Failed to run ICT/DexterLab engine.');
         return;
       }
-      setAnalysis(data as IctSetupAnalysis);
+      const computed = data as IctSetupAnalysis;
+      setAnalysis(computed);
+      const bracket = deriveQuantBracketFromSetup({
+        candles: customCandles,
+        analysis: computed,
+        precision: derivedPrecision,
+      });
+      if (bracket) {
+        void runDayTraderSimulation({
+          targetSym: customSymbol,
+          targetTf: customTf,
+          targetCandles: customCandles,
+          direction: bracket.direction,
+          entry: bracket.entry,
+          stopLoss: bracket.stopLoss,
+          takeProfit: bracket.takeProfit,
+          precision: derivedPrecision,
+          bracketLabel: bracket.label,
+        });
+      }
     } catch (err) {
       setEngineError(err instanceof Error ? err.message : 'Engine request failed.');
     } finally {
       setEngineLoading(false);
+    }
+  }
+
+  async function runDayTraderSimulation(opts?: {
+    targetSym?: string;
+    targetTf?: string;
+    targetCandles?: Candle[];
+    direction?: 'BULLISH' | 'BEARISH';
+    entry?: number;
+    stopLoss?: number;
+    takeProfit?: number;
+    precision?: number;
+    bracketLabel?: string;
+  }) {
+    const activeCandles = opts?.targetCandles ?? candles;
+    const derivedPrec =
+      opts?.precision ??
+      (symbol.includes('EUR') || symbol.includes('GBP') || symbol.includes('AUD') ? 4 : 2);
+    const fallbackBracket =
+      opts?.entry !== undefined && opts?.stopLoss !== undefined && opts?.takeProfit !== undefined
+        ? null
+        : deriveQuantBracketFromSetup({
+            candles: activeCandles,
+            analysis,
+            precision: derivedPrec,
+          });
+
+    const entry = opts?.entry ?? fallbackBracket?.entry;
+    const stopLoss = opts?.stopLoss ?? fallbackBracket?.stopLoss;
+    const takeProfit = opts?.takeProfit ?? fallbackBracket?.takeProfit;
+    const direction = opts?.direction ?? fallbackBracket?.direction;
+    const bracketLabel = opts?.bracketLabel ?? fallbackBracket?.label;
+    if (entry === undefined || stopLoss === undefined || takeProfit === undefined || !direction) return;
+
+    const simSeq = ++simSeqRef.current;
+    setSimLoading(true);
+    setSimError(null);
+    try {
+      const resp = await fetch('/api/ict/day-trader-skill/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: opts?.targetSym ?? analysis?.symbol ?? tvSymbol,
+          timeframe: opts?.targetTf ?? timeframe,
+          candles: activeCandles,
+          direction,
+          entry,
+          stopLoss,
+          takeProfit,
+          accountBudgetUsd: Number(accountBudgetRef.current) || 5000,
+          replays: 2500,
+          precision: derivedPrec,
+        }),
+      });
+      const data = await resp.json();
+      if (simSeq !== simSeqRef.current) return;
+      if (!resp.ok || !data.ok) {
+        setSimError(data.error ?? 'Monte Carlo simulation failed.');
+        return;
+      }
+      setDayTraderSuite({
+        timeMachine: data.timeMachine,
+        riskGate: data.riskGate,
+        promptDigest: data.promptDigest,
+        bracketLabel,
+      });
+    } catch (err) {
+      if (simSeq === simSeqRef.current) {
+        setSimError(err instanceof Error ? err.message : 'Simulation request failed.');
+      }
+    } finally {
+      if (simSeq === simSeqRef.current) {
+        setSimLoading(false);
+      }
+    }
+  }
+
+  async function runEquityResearch(action: 'news' | 'facts' | 'ptr') {
+    setResearchLoading(true);
+    setResearchResult(null);
+    try {
+      const resp = await fetch('/api/ict/day-trader-skill/research', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action,
+          ticker: researchTicker.trim() || 'NVDA',
+          member: 'pelosi',
+        }),
+      });
+      const data = await resp.json();
+      if (data.error && !data.payload) {
+        setResearchResult(`ERROR: ${data.error}`);
+      } else {
+        setResearchResult(JSON.stringify(data.payload ?? data, null, 2).slice(0, 2600));
+      }
+    } catch (err) {
+      setResearchResult(err instanceof Error ? err.message : 'Research lookup failed.');
+    } finally {
+      setResearchLoading(false);
+    }
+  }
+
+  const refreshAssetLedger = useCallback(async (targetSym: string) => {
+    try {
+      const qs = new URLSearchParams({ symbol: normalizeTradingViewSymbol(targetSym) });
+      const resp = await fetch(`/api/ict/asset-ledger?${qs.toString()}`);
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data.ok) {
+        setDossier(data.dossier ?? null);
+        setAllSummaries(data.summaries ?? []);
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAssetLedger(tvSymbol);
+  }, [tvSymbol, refreshAssetLedger]);
+
+  async function handleVerifyAssetOutcomes(targetSym = tvSymbol) {
+    if (verifyingOutcomes) return;
+    setVerifyingOutcomes(true);
+    setVerifyFeedback(null);
+    try {
+      const resp = await fetch('/api/ict/asset-ledger/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ symbol: targetSym, auditLatestWithGemini: true }),
+      });
+      const data = await resp.json();
+      if (resp.ok) {
+        setDossier(data.dossier ?? null);
+        setAllSummaries(data.summaries ?? []);
+        if (data.journal && data.journalStats && onJournalSynced) {
+          onJournalSynced({
+            trades: data.journal.trades,
+            ruleWeights: data.journal.ruleWeights,
+            stats: data.journalStats,
+          });
+        }
+        setVerifyFeedback(
+          `${data.liveSnapshotSummary} · Checked ${data.evaluatedCount ?? 0} setup(s) · Synced ${data.journalSyncedCount ?? 0} outcome(s) to Learning Journal.`,
+        );
+      } else {
+        setVerifyFeedback(data.error ?? 'Verification failed.');
+      }
+    } catch (err) {
+      setVerifyFeedback(err instanceof Error ? err.message : 'Verification request failed.');
+    } finally {
+      setVerifyingOutcomes(false);
+    }
+  }
+
+  function openPrefilledThesisForm() {
+    const liveClose = latestLiveSnap?.primary?.metrics?.lastClose;
+    const prec = latestLiveSnap?.primary?.precision ?? 2;
+    const plan = analysis?.executionPlan;
+    const tvShort = (tvSymbol.split(':')[1] ?? tvSymbol).toUpperCase();
+    const planMatchesActiveSymbol =
+      Boolean(plan) &&
+      Boolean(analysis?.symbol) &&
+      (analysis!.symbol.toUpperCase() === tvShort || analysis!.symbol.toUpperCase() === tvSymbol.toUpperCase());
+
+    if (plan && planMatchesActiveSymbol) {
+      setThesisBias(analysis?.verdict === 'BEARISH' ? 'BEARISH' : 'BULLISH');
+      setThesisEntry(String(plan.entry));
+      setThesisSl(String(plan.stopLoss));
+      setThesisTp1(String(plan.tp1Neg1_0Sd));
+      setThesisTp2(String(plan.tp2Neg2_0Sd));
+    } else if (liveClose !== undefined) {
+      const step = liveClose * 0.004;
+      const defaultBias = latestLiveSnap?.primary?.latestSweep?.expectedDirection === 'BEARISH' ? 'BEARISH' : 'BULLISH';
+      setThesisBias(defaultBias);
+      setThesisEntry(String(liveClose));
+      if (defaultBias === 'BEARISH') {
+        setThesisSl(String(Number((liveClose + step).toFixed(prec))));
+        setThesisTp1(String(Number((liveClose - step * 1.5).toFixed(prec))));
+        setThesisTp2(String(Number((liveClose - step * 2.5).toFixed(prec))));
+      } else {
+        setThesisSl(String(Number((liveClose - step).toFixed(prec))));
+        setThesisTp1(String(Number((liveClose + step * 1.5).toFixed(prec))));
+        setThesisTp2(String(Number((liveClose + step * 2.5).toFixed(prec))));
+      }
+    }
+    setShowLogThesisForm((prev) => !prev);
+  }
+
+  async function handleSaveThesisToMemory(e: FormEvent) {
+    e.preventDefault();
+    if (savingThesis) return;
+    setSavingThesis(true);
+    setVerifyFeedback(null);
+    try {
+      const resp = await fetch('/api/ict/asset-ledger/log-thesis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: tvSymbol,
+          sourceKind: 'MANUAL_THESIS',
+          timeframesCaptured: frames.length > 0 ? frames.map((f) => f.timeframe) : [activeTvTf.slotName],
+          bias: thesisBias,
+          scenario: `Tracked IPDA ${thesisBias} Setup (${activeTvTf.slotName})`,
+          poiZone: latestLiveSnap?.primary?.latestFvg
+            ? `${latestLiveSnap.primary.latestFvg.direction} FVG [${latestLiveSnap.primary.latestFvg.low}-${latestLiveSnap.primary.latestFvg.high}]`
+            : `${activeTvTf.slotName} Liquidity POI`,
+          entryPrice: thesisEntry.trim() ? Number(thesisEntry) : undefined,
+          stopLoss: thesisSl.trim() ? Number(thesisSl) : undefined,
+          tp1: thesisTp1.trim() ? Number(thesisTp1) : undefined,
+          tp2: thesisTp2.trim() ? Number(thesisTp2) : undefined,
+          confluenceScore: analysis?.confluenceScore ?? 8,
+          narrativeSummary:
+            thesisNotes.trim() ||
+            `Tracked ${tvSymbol} ${thesisBias} IPDA setup from ${activeTvTf.slotName} walkthrough.`,
+          lastKnownPrice: latestLiveSnap?.primary?.metrics?.lastClose ?? undefined,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        setDossier(data.dossier);
+        setAllSummaries(data.summaries ?? []);
+        setThesisNotes('');
+        setShowLogThesisForm(false);
+        setVerifyFeedback(`Saved ${data.dossier.symbol} thesis to persistent IPDA Asset Memory.`);
+      } else {
+        setVerifyFeedback(data.error ?? 'Failed to save thesis.');
+      }
+    } finally {
+      setSavingThesis(false);
+    }
+  }
+
+  async function handleDeleteAnalysisRecord(analysisId: string) {
+    const encodedSym = encodeURIComponent(tvSymbol);
+    const resp = await fetch(`/api/ict/asset-ledger/${encodedSym}/${analysisId}`, { method: 'DELETE' });
+    if (resp.ok) {
+      const data = await resp.json();
+      setDossier(data.dossier ?? null);
+      setAllSummaries(data.summaries ?? []);
     }
   }
 
@@ -195,13 +551,27 @@ export function IctDexterView({
       '0.5',
       '5M',
     );
+    void fetch('/api/ict/day-trader-skill/status')
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok && d.status) setSkillStatus(d.status as DayTraderSkillStatusView);
+      })
+      .catch(() => {});
     if (liveFeedVisionEnabled) {
-      void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, activeTvTf.slotName, false);
+      void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, activeTvTf.slotName, false, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  function loadPreset(preset: 'NQ' | 'EURUSD') {
+  function loadPreset(preset: 'NQ' | 'EURUSD' | 'V75') {
+    if (preset === 'V75') {
+      setTvSymbol('DERIV:VOLATILITY_75_INDEX');
+      setCorrelatedSmtSymbol('DERIV:VOLATILITY_100_INDEX');
+      setSymbol('VOLATILITY_75_INDEX');
+      setTimeframe('5M');
+      void fetchAndCaptureTf('DERIV:VOLATILITY_75_INDEX', 'DERIV:VOLATILITY_100_INDEX', activeTvTf.slotName, false, true);
+      return;
+    }
     if (preset === 'NQ') {
       setTvSymbol('CAPITALCOM:US100');
       setCorrelatedSmtSymbol('CAPITALCOM:US500');
@@ -221,6 +591,7 @@ export function IctDexterView({
         '0.5',
         '5M',
       );
+      void fetchAndCaptureTf('CAPITALCOM:US100', 'CAPITALCOM:US500', activeTvTf.slotName, false, false);
     } else {
       setTvSymbol('FX:EURUSD');
       setCorrelatedSmtSymbol('CAPITALCOM:DXY');
@@ -240,6 +611,7 @@ export function IctDexterView({
         '0.0002',
         '5M',
       );
+      void fetchAndCaptureTf('FX:EURUSD', 'CAPITALCOM:DXY', activeTvTf.slotName, false, false);
     }
   }
 
@@ -266,6 +638,7 @@ export function IctDexterView({
       targetCorrSym: string,
       tfSlot: string,
       announceVoice: boolean,
+      syncQuantPanel = false,
     ): Promise<UploadedFrame | null> => {
       try {
         const qs = new URLSearchParams({
@@ -279,6 +652,44 @@ export function IctDexterView({
 
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
           return null;
+        }
+
+        if (syncQuantPanel && snap.primary.candles.length >= 10 && snap.primary.metrics) {
+          const recentCandles = snap.primary.candles.slice(-24);
+          const m = snap.primary.metrics;
+          const prec = snap.primary.precision ?? 2;
+          const derivedBias: Bias =
+            snap.primary.latestSweep?.expectedDirection === 'BEARISH'
+              ? 'BEARISH'
+              : snap.primary.latestSweep?.expectedDirection === 'BULLISH'
+                ? 'BULLISH'
+                : m.zoneLabel === 'PREMIUM'
+                  ? 'BEARISH'
+                  : 'BULLISH';
+          const shortSym = (snap.primary.tvSymbol.split(':')[1] ?? snap.primary.tvSymbol).toUpperCase();
+          const highStr = m.rangeHigh.toFixed(prec);
+          const lowStr = m.rangeLow.toFixed(prec);
+          const slBuf = Number(((m.rangeHigh - m.rangeLow) * 0.015).toFixed(prec));
+          const slBufStr = String(slBuf > 0 ? slBuf : prec >= 4 ? 0.0002 : 0.5);
+          const mappedTf = ['1M', '5M', '15M', '1H', '4H', 'Daily'].includes(tfSlot) ? tfSlot : '5M';
+
+          setSymbol(shortSym);
+          setTimeframe(mappedTf);
+          setHtfBias(derivedBias);
+          setCandles(recentCandles);
+          setAnchorHighInput(highStr);
+          setAnchorLowInput(lowStr);
+          setSlBufferInput(slBufStr);
+          void runQuantitativeEngine(
+            recentCandles,
+            derivedBias,
+            highStr,
+            lowStr,
+            shortSym,
+            slBufStr,
+            mappedTf,
+            prec,
+          );
         }
 
         const rendered = renderLiveFeedChartImage(snap, showSmtChart || Boolean(snap.correlated?.ok));
@@ -311,6 +722,7 @@ export function IctDexterView({
         return null;
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [handleFrameCaptured, nyTime, onSendLiveVisionFrame, showSmtChart, voiceStatus],
   );
 
@@ -322,11 +734,20 @@ export function IctDexterView({
       setCorrelatedSmtSymbol(nextCorr);
       const shortName = normalized.split(':')[1] ?? normalized;
       setSymbol(shortName);
+      void fetchAndCaptureTf(normalized, nextCorr, activeTvTf.slotName, false, true);
+    },
+    [activeTvTf.slotName, fetchAndCaptureTf],
+  );
+
+  const handleCorrelatedSmtChange = useCallback(
+    (nextCorrSym: string) => {
+      const normalizedCorr = normalizeTradingViewSymbol(nextCorrSym);
+      setCorrelatedSmtSymbol(normalizedCorr);
       if (liveFeedVisionEnabled) {
-        void fetchAndCaptureTf(normalized, nextCorr, activeTvTf.slotName, false);
+        void fetchAndCaptureTf(tvSymbol, normalizedCorr, activeTvTf.slotName, false, false);
       }
     },
-    [activeTvTf.slotName, fetchAndCaptureTf, liveFeedVisionEnabled],
+    [activeTvTf.slotName, fetchAndCaptureTf, liveFeedVisionEnabled, tvSymbol],
   );
 
   const handleTvTimeframeChange = useCallback(
@@ -336,10 +757,11 @@ export function IctDexterView({
       if (liveFeedVisionEnabled) {
         const shouldAnnounce =
           typeof announceOverride === 'boolean' ? announceOverride : autoNarrateTf && voiceStatus === 'live';
-        void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, nextTf.slotName, shouldAnnounce);
+        const shouldSyncQuant = symbol !== 'NQ1!' && symbol !== 'EURUSD';
+        void fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, nextTf.slotName, shouldAnnounce, shouldSyncQuant);
       }
     },
-    [autoNarrateTf, correlatedSmtSymbol, fetchAndCaptureTf, liveFeedVisionEnabled, tvSymbol, voiceStatus],
+    [autoNarrateTf, correlatedSmtSymbol, fetchAndCaptureTf, liveFeedVisionEnabled, symbol, tvSymbol, voiceStatus],
   );
 
   async function handleAddChartImage(e: ChangeEvent<HTMLInputElement>) {
@@ -368,7 +790,6 @@ export function IctDexterView({
       if (sourceFrames.length === 0 || aiLoading) return;
       setAiLoading(true);
       setAiError(null);
-      setCopiedReport(false);
       try {
         const ordered = [...sourceFrames].sort(
           (a, b) => TIMEFRAME_OPTIONS.indexOf(a.timeframe) - TIMEFRAME_OPTIONS.indexOf(b.timeframe),
@@ -402,6 +823,7 @@ export function IctDexterView({
             anchorLow: anchorLowInput.trim() ? Number(anchorLowInput) : undefined,
             notes: aiNotes,
             chartStateSummary: chartStateSummary || undefined,
+            accountBudgetUsd: Number(accountBudgetRef.current) || 5000,
           }),
         });
         const data = await resp.json();
@@ -410,13 +832,20 @@ export function IctDexterView({
           return;
         }
         setAiReport(data.analysis);
+        if (data.dayTraderValidation) {
+          setDayTraderSuite(data.dayTraderValidation);
+        }
+        if (data.dossier) {
+          setDossier(data.dossier);
+          void refreshAssetLedger(tvSymbol);
+        }
         setCopilotMessages((prev) => [
           ...prev,
           {
             id: `${Date.now()}-master`,
             role: 'jarvis',
             timeframe: activeTvTf.slotName,
-            text: 'Completed full 10-Section MASTER STANDARD ANALYSIS across your captured top-down stack. Inspect the report below or ask me about entry, SL, and targets.',
+            text: `Completed full 10-Section + 9.5 MASTER STANDARD ANALYSIS for ${tvSymbol} and archived it to persistent IPDA Asset Memory.`,
           },
         ]);
       } catch (err) {
@@ -426,6 +855,7 @@ export function IctDexterView({
       }
     },
     [
+      accountBudgetInput,
       activeTvTf.slotName,
       aiLoading,
       aiNotes,
@@ -463,7 +893,7 @@ export function IctDexterView({
       setActiveTvTf(matchedTf);
       setSelectedSlotTf(matchedTf.slotName);
       if (liveFeedVisionEnabled) {
-        void fetchAndCaptureTf(nextSym, nextCorr, matchedTf.slotName, false);
+        void fetchAndCaptureTf(nextSym, nextCorr, matchedTf.slotName, false, Boolean(directive.symbol));
       }
     } else if (directive.type === 'ict_run_master_analysis') {
       void handleAnalyzeChartStack();
@@ -486,24 +916,127 @@ export function IctDexterView({
     handleTvTimeframeChange(tfObj, true);
   }
 
+  const handleChartIframeLoaded = useCallback(
+    (info: { symbol: string; tvInterval: string; slotName: string; embedUrl: string }) => {
+      lastLoadedTvKeyRef.current = `${info.symbol}|${info.tvInterval}`;
+      if (tvLoadWaiterRef.current && tvLoadWaiterRef.current.expectedInterval === info.tvInterval) {
+        const resolve = tvLoadWaiterRef.current.resolve;
+        tvLoadWaiterRef.current = null;
+        resolve();
+      }
+    },
+    [],
+  );
+
+  function waitForTvChartToLoad(targetSym: string, targetTvInterval: string, timeoutMs = 6000): Promise<void> {
+    const normalizedSym = normalizeTradingViewSymbol(targetSym);
+    const key = `${normalizedSym}|${targetTvInterval}`;
+    if (lastLoadedTvKeyRef.current === key) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        if (tvLoadWaiterRef.current?.expectedInterval === targetTvInterval) {
+          tvLoadWaiterRef.current = null;
+        }
+        resolve();
+      }, timeoutMs);
+      tvLoadWaiterRef.current = {
+        expectedInterval: targetTvInterval,
+        resolve: () => {
+          window.clearTimeout(timer);
+          resolve();
+        },
+      };
+    });
+  }
+
+  function handleStopAutoScan() {
+    cancelAutoScanRef.current = true;
+    if (tvLoadWaiterRef.current) {
+      const resolve = tvLoadWaiterRef.current.resolve;
+      tvLoadWaiterRef.current = null;
+      resolve();
+    }
+  }
+
   async function handleAutoScanAll8Tfs() {
-    if (autoScanLoading) return;
+    if (autoScanLoading || aiLoading) return;
+    cancelAutoScanRef.current = false;
     setAutoScanLoading(true);
     setAiError(null);
+    setAiReport(null);
+    setFrames([]);
+
+    const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
     const collected: UploadedFrame[] = [];
+
     try {
-      for (const tfSlot of TOP_DOWN_SEQUENCE) {
+      for (let idx = 0; idx < TOP_DOWN_SEQUENCE.length; idx++) {
+        if (cancelAutoScanRef.current) break;
+
+        const tfSlot = TOP_DOWN_SEQUENCE[idx];
         const tfObj = TV_TIMEFRAMES.find((t) => t.slotName === tfSlot);
+        const tvInterval = tfObj?.tvInterval ?? '5';
+
         if (tfObj) {
           setActiveTvTf(tfObj);
           setSelectedSlotTf(tfObj.slotName);
         }
-        const frame = await fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, tfSlot, false);
+
+        setScanProgress({
+          step: idx + 1,
+          total: TOP_DOWN_SEQUENCE.length,
+          timeframe: tfSlot,
+          phase: 'WAITING_TV_LOAD',
+          statusText: `Step ${idx + 1}/8 (${tfSlot}): Loading TradingView chart & waiting for candles to render...`,
+        });
+
+        // Wait for the TradingView iframe to fire onLoad for this interval, then allow chart canvas settle
+        await waitForTvChartToLoad(tvSymbol, tvInterval, 6500);
+        if (cancelAutoScanRef.current) break;
+        await sleep(850);
+        if (cancelAutoScanRef.current) break;
+
+        setScanProgress({
+          step: idx + 1,
+          total: TOP_DOWN_SEQUENCE.length,
+          timeframe: tfSlot,
+          phase: 'CAPTURING_CHART',
+          statusText: `Step ${idx + 1}/8 (${tfSlot}): Chart loaded — capturing OHLC structure, PD arrays & SMT state...`,
+        });
+
+        if (pixelCapturerRef.current) {
+          pixelCapturerRef.current(tfSlot);
+        }
+
+        const shouldSyncQuant = tfSlot === '5M' || tfSlot === '1M';
+        let frame = await fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, tfSlot, false, shouldSyncQuant);
+        if (!frame && !cancelAutoScanRef.current) {
+          await sleep(450);
+          frame = await fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, tfSlot, false, shouldSyncQuant);
+        }
         if (frame) {
           collected.push(frame);
         }
+        await sleep(250);
       }
+
+      if (cancelAutoScanRef.current) {
+        setAiError(
+          `Auto-Scan paused by operator. Captured ${collected.length} chart frame(s) — you can resume or run the 10-Section analysis with the captured stack.`,
+        );
+        return;
+      }
+
       if (collected.length > 0) {
+        setScanProgress({
+          step: TOP_DOWN_SEQUENCE.length,
+          total: TOP_DOWN_SEQUENCE.length,
+          timeframe: '1M',
+          phase: 'RUNNING_REPORT',
+          statusText: `All ${collected.length} charts loaded & scanned (Monthly -> 1M). Synthesizing 10-Section Master Standard Analysis...`,
+        });
         await handleAnalyzeChartStack(collected);
       } else {
         setAiError(
@@ -512,6 +1045,7 @@ export function IctDexterView({
       }
     } finally {
       setAutoScanLoading(false);
+      setScanProgress(null);
     }
   }
 
@@ -609,13 +1143,6 @@ export function IctDexterView({
     void submitCopilotMessage(copilotInput);
   }
 
-  async function handleCopyReport() {
-    if (!aiReport || !navigator.clipboard?.writeText) return;
-    await navigator.clipboard.writeText(aiReport);
-    setCopiedReport(true);
-    window.setTimeout(() => setCopiedReport(false), 2000);
-  }
-
   // SVG Candlestick + SD Overlay Geometry
   const chartGeometry = useMemo(() => {
     const prices = candles.flatMap((c) => [c.high, c.low]);
@@ -644,26 +1171,33 @@ export function IctDexterView({
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">
+          <h2 className="text-lg font-display font-semibold tracking-tight text-[#161B18] dark:text-[#E8ECE9]">
             ICT 2022 + DexterLab Quantitative Market Desk
           </h2>
-          <p className="text-xs text-slate-400 mt-0.5">
-            Live TradingView desk, guided Monthly -&gt; 1M top-down Co-Pilot voice/vision walkthrough, and 10-Section Master Standard Analysis.
+          <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+            Live TradingView desk, guided Monthly -&gt; 1M top-down Co-Pilot voice/vision walkthrough, and 10-Section + 9.5 Master Standard Analysis.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => loadPreset('V75')}
+            className="ac-primary-btn px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
+          >
+            Focus V75 (Deriv)
+          </button>
           <button
             type="button"
             onClick={() => loadPreset('NQ')}
-            className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#0d1421] border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className="ac-glass-btn px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
           >
             Load NQ1! Bearish Sample
           </button>
           <button
             type="button"
             onClick={() => loadPreset('EURUSD')}
-            className="px-3 py-1.5 rounded-md text-xs font-medium bg-[#0d1421] border border-slate-700 text-slate-200 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+            className="ac-glass-btn px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
           >
             Load EURUSD Bullish Sample
           </button>
@@ -671,15 +1205,15 @@ export function IctDexterView({
       </div>
 
       {/* Guided 8-Step Top-Down Progression Stepper (Monthly -> 1M) */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-sky-500/30 space-y-3">
+      <section className="ac-surface rounded-2xl p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Layers className="w-4 h-4 text-cyan-300" aria-hidden="true" />
+            <Layers className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-100 font-mono">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-[#161B18] dark:text-[#E8ECE9] font-mono">
                 Top-Down Walkthrough (Monthly -&gt; 1M Execution Gate)
               </h3>
-              <p className="text-[11px] text-slate-400 font-mono">
+              <p className="text-[11px] text-[#646D67] dark:text-[#8E9892] font-mono">
                 {isM1Ready
                   ? '1M REACHED — Ready for final 10-Section execution verdict & live trade discussion.'
                   : `HTF/MTF Gathering (${frames.length}/8 captured) — Step down from Monthly to 1M with JARVIS before calling entry.`}
@@ -691,9 +1225,9 @@ export function IctDexterView({
             <button
               type="button"
               onClick={handleStartTopDown}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-sky-500/15 text-sky-200 border border-sky-500/40 hover:bg-sky-500/25 cursor-pointer"
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
             >
-              <Play className="w-3.5 h-3.5" aria-hidden="true" />
+              <Play className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
               Start Top-Down (Monthly)
             </button>
 
@@ -701,7 +1235,7 @@ export function IctDexterView({
               <button
                 type="button"
                 onClick={handleStepNextTf}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-cyan-500/20 text-cyan-200 border border-cyan-400/50 hover:bg-cyan-500/30 cursor-pointer"
+                className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
               >
                 Next TF -&gt; {nextTopDownTf}
                 <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
@@ -713,24 +1247,58 @@ export function IctDexterView({
                 type="button"
                 disabled={aiLoading}
                 onClick={() => void handleAnalyzeChartStack()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-amber-500/20 text-amber-200 border border-amber-400/55 hover:bg-amber-500/30 disabled:opacity-50 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-amber-500/15 text-amber-700 dark:text-amber-200 border border-amber-500/45 hover:bg-amber-500/25 disabled:opacity-50 cursor-pointer"
               >
                 <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
                 {aiLoading ? 'Analyzing...' : '1M Verdict: Run 10-Section'}
               </button>
             )}
 
-            <button
-              type="button"
-              disabled={autoScanLoading || aiLoading}
-              onClick={() => void handleAutoScanAll8Tfs()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/45 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-              {autoScanLoading ? 'Scanning M -> 1M...' : 'Auto-Scan All 8 TFs (M -> 1M)'}
-            </button>
+            {autoScanLoading ? (
+              <button
+                type="button"
+                onClick={handleStopAutoScan}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-rose-500/15 text-rose-700 dark:text-rose-200 border border-rose-500/45 hover:bg-rose-500/25 cursor-pointer"
+              >
+                <Square className="w-3 h-3" aria-hidden="true" />
+                Stop Scan ({scanProgress?.step ?? 0}/8)
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={aiLoading}
+                onClick={() => void handleAutoScanAll8Tfs()}
+                className="ac-primary-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                Auto-Scan All 8 TFs (M -&gt; 1M)
+              </button>
+            )}
           </div>
         </div>
+
+        {scanProgress && (
+          <div
+            data-testid="ict-autoscan-progress"
+            className="ac-surface-muted p-2.5 rounded-xl space-y-1.5 text-xs font-mono"
+          >
+            <div className="flex items-center justify-between gap-2 text-[#161B18] dark:text-[#E8ECE9]">
+              <span className="inline-flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+                {scanProgress.statusText}
+              </span>
+              <span className="tabular-nums text-[#2A8556] dark:text-[#5DBE8A]">
+                {scanProgress.step} / {scanProgress.total}
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full bg-black/10 dark:bg-white/10 overflow-hidden">
+              <div
+                className="h-full bg-[#2A8556] dark:bg-[#5DBE8A] transition-all duration-300"
+                style={{ width: `${Math.round((scanProgress.step / scanProgress.total) * 100)}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5">
           {TOP_DOWN_SEQUENCE.map((slot, idx) => {
@@ -742,18 +1310,18 @@ export function IctDexterView({
                 key={slot}
                 type="button"
                 onClick={() => handleTvTimeframeChange(tfObj)}
-                className={`px-2 py-1.5 rounded border text-xs font-mono flex items-center justify-between cursor-pointer transition-colors ${
+                className={`px-2 py-1.5 rounded-lg border text-xs font-mono flex items-center justify-between cursor-pointer transition-colors ${
                   isCurrent
-                    ? 'bg-cyan-500/20 border-cyan-400 text-cyan-100 font-semibold'
+                    ? 'bg-[#1C211E] text-white border-[#1C211E] dark:bg-[#2C322E] dark:border-[#5DBE8A]/50 dark:text-[#E8ECE9] font-semibold'
                     : isCaptured
-                      ? 'bg-emerald-500/10 border-emerald-500/35 text-emerald-200'
-                      : 'bg-[#070b12] border-slate-800 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      ? 'bg-emerald-500/10 border-emerald-500/35 text-[#2A8556] dark:text-emerald-200'
+                      : 'ac-surface-muted text-[#646D67] dark:text-[#8E9892] hover:text-[#161B18] dark:hover:text-[#E8ECE9]'
                 }`}
               >
                 <span>
                   {idx + 1}. {slot}
                 </span>
-                {isCaptured && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />}
+                {isCaptured && <CheckCircle2 className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A] shrink-0" aria-hidden="true" />}
               </button>
             );
           })}
@@ -765,7 +1333,7 @@ export function IctDexterView({
         symbol={tvSymbol}
         onSymbolChange={handleTvSymbolChange}
         correlatedSymbol={correlatedSmtSymbol}
-        onCorrelatedSymbolChange={setCorrelatedSmtSymbol}
+        onCorrelatedSymbolChange={handleCorrelatedSmtChange}
         activeTf={activeTvTf}
         onTimeframeChange={(tf) => handleTvTimeframeChange(tf)}
         showSmtChart={showSmtChart}
@@ -775,6 +1343,12 @@ export function IctDexterView({
         onToggleLiveFeedVision={setLiveFeedVisionEnabled}
         onFrameCaptured={handleFrameCaptured}
         onFeedSnapshotUpdated={setLatestLiveSnap}
+        externalSnapshot={latestLiveSnap}
+        onChartIframeLoaded={handleChartIframeLoaded}
+        onRegisterPixelCapturer={(fn) => {
+          pixelCapturerRef.current = fn;
+        }}
+        themeMode={themeMode}
         voiceStatus={voiceStatus}
         onSendLiveVisionFrame={onSendLiveVisionFrame}
       />
@@ -782,14 +1356,14 @@ export function IctDexterView({
       {/* Dedicated In-Module Talk with JARVIS — Live Top-Down Co-Pilot Dock */}
       <section
         data-testid="ict-jarvis-copilot"
-        className="p-4 rounded-lg bg-[#0d1421] border border-cyan-500/25 space-y-3"
+        className="ac-surface rounded-2xl p-4 space-y-3"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-slate-800/80">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-2.5 border-b border-black/[0.08] dark:border-white/[0.08]">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
               Talk with JARVIS — Live ICT Co-Pilot ({tvSymbol} · {activeTvTf.slotName})
             </h3>
-            <p className="text-[11px] font-mono text-slate-400 mt-0.5">
+            <p className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5">
               {voiceStatus === 'live'
                 ? voiceLinkMode === 'duplex_mic'
                   ? 'LIVE MIC + VISION: Speak naturally as we navigate timeframes together.'
@@ -799,22 +1373,22 @@ export function IctDexterView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-300 cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#646D67] dark:text-[#CBD3CE] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={autoNarrateTf}
                 onChange={(e) => setAutoNarrateTf(e.target.checked)}
-                className="accent-cyan-400"
+                className="accent-[#2A8556] dark:accent-[#5DBE8A]"
               />
               Narrate on TF Switch
             </label>
 
-            <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-slate-300 cursor-pointer select-none">
+            <label className="inline-flex items-center gap-1.5 text-[11px] font-mono text-[#646D67] dark:text-[#CBD3CE] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={speakCopilotReplies}
                 onChange={(e) => setSpeakCopilotReplies(e.target.checked)}
-                className="accent-cyan-400"
+                className="accent-[#2A8556] dark:accent-[#5DBE8A]"
               />
               Speak Replies
             </label>
@@ -825,10 +1399,10 @@ export function IctDexterView({
                   <button
                     type="button"
                     onClick={onToggleMute}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border cursor-pointer ${
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-medium border cursor-pointer ${
                       muted
-                        ? 'bg-amber-500/15 text-amber-200 border-amber-500/40'
-                        : 'bg-[#070b12] text-slate-200 border-slate-700'
+                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-200 border-amber-500/40'
+                        : 'ac-glass-btn'
                     }`}
                   >
                     {muted ? <MicOff className="w-3.5 h-3.5" aria-hidden="true" /> : <Mic className="w-3.5 h-3.5" aria-hidden="true" />}
@@ -839,7 +1413,7 @@ export function IctDexterView({
                   <button
                     type="button"
                     onClick={onStopVoice}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-rose-500/15 text-rose-200 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium bg-rose-500/15 text-rose-700 dark:text-rose-200 border border-rose-500/40 hover:bg-rose-500/25 cursor-pointer"
                   >
                     <PhoneOff className="w-3.5 h-3.5" aria-hidden="true" />
                     End Co-Pilot Link
@@ -853,7 +1427,7 @@ export function IctDexterView({
                     type="button"
                     onClick={onStartAudioCoPilot}
                     disabled={voiceStatus === 'connecting'}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-emerald-500/15 text-emerald-200 border border-emerald-500/40 hover:bg-emerald-500/25 disabled:opacity-50 cursor-pointer"
+                    className="ac-primary-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium disabled:opacity-50 cursor-pointer"
                   >
                     <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
                     {voiceStatus === 'connecting' ? 'Connecting...' : 'Connect Audio + Chat Co-Pilot'}
@@ -864,9 +1438,9 @@ export function IctDexterView({
                     type="button"
                     onClick={onStartMicVoice}
                     disabled={voiceStatus === 'connecting'}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-50 cursor-pointer"
+                    className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium disabled:opacity-50 cursor-pointer"
                   >
-                    <Mic className="w-3.5 h-3.5" aria-hidden="true" />
+                    <Mic className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
                     Engage Mic Voice
                   </button>
                 )}
@@ -878,7 +1452,7 @@ export function IctDexterView({
         {voiceError && (
           <div
             role="alert"
-            className="p-2.5 rounded bg-amber-500/10 border border-amber-500/35 text-xs font-mono text-amber-200 flex flex-wrap items-center justify-between gap-2"
+            className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/35 text-xs font-mono text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2"
           >
             <span>
               {voiceError} (You can still use <strong>Connect Audio + Chat Co-Pilot</strong> or type right below.)
@@ -888,7 +1462,7 @@ export function IctDexterView({
                 href={window.location.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 hover:bg-cyan-500/25"
+                className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-lg"
               >
                 <ExternalLink className="w-3 h-3" aria-hidden="true" />
                 Open Standalone Tab
@@ -898,27 +1472,31 @@ export function IctDexterView({
         )}
 
         {(liveInputTranscript || liveOutputTranscript || copilotMessages.length > 0) && (
-          <div className="p-3 rounded bg-[#070b12] border border-slate-800/80 space-y-2 max-h-56 overflow-y-auto text-xs font-mono">
+          <div className="ac-surface-muted p-3 rounded-xl space-y-2 max-h-56 overflow-y-auto text-xs font-mono">
             {copilotMessages.map((msg) => (
               <div
                 key={msg.id}
-                className={msg.role === 'user' ? 'text-sky-300' : 'text-cyan-100 whitespace-pre-wrap leading-relaxed'}
+                className={
+                  msg.role === 'user'
+                    ? 'text-sky-700 dark:text-sky-300'
+                    : 'text-[#161B18] dark:text-[#E8ECE9] whitespace-pre-wrap leading-relaxed'
+                }
               >
-                <span className="text-slate-500 mr-2">
+                <span className="text-[#646D67] dark:text-[#8E9892] mr-2">
                   [{msg.timeframe}] {msg.role === 'user' ? 'YOU:' : 'JARVIS:'}
                 </span>
                 {msg.text}
               </div>
             ))}
             {liveInputTranscript && (
-              <div className="text-sky-300">
-                <span className="text-slate-500 mr-2">YOU (MIC):</span>
+              <div className="text-sky-700 dark:text-sky-300">
+                <span className="text-[#646D67] dark:text-[#8E9892] mr-2">YOU (MIC):</span>
                 {liveInputTranscript}
               </div>
             )}
             {liveOutputTranscript && (
-              <div className="text-emerald-200">
-                <span className="text-slate-500 mr-2">JARVIS (LIVE):</span>
+              <div className="text-[#2A8556] dark:text-[#5DBE8A]">
+                <span className="text-[#646D67] dark:text-[#8E9892] mr-2">JARVIS (LIVE):</span>
                 {liveOutputTranscript}
               </div>
             )}
@@ -933,7 +1511,7 @@ export function IctDexterView({
                 `Read ${tvSymbol} on ${activeTvTf.slotName}: what bias, liquidity pools, PD arrays, and Obsidian C.E. levels do you see?`,
               )
             }
-            className="px-2.5 py-1 rounded text-[11px] font-mono bg-[#070b12] border border-slate-700 text-slate-300 hover:text-cyan-200 hover:border-cyan-500/40 cursor-pointer"
+            className="ac-glass-btn px-2.5 py-1 rounded-lg text-[11px] font-mono cursor-pointer"
           >
             Read {activeTvTf.slotName} Chart
           </button>
@@ -944,7 +1522,7 @@ export function IctDexterView({
                 `Compare ${tvSymbol} vs ${correlatedSmtSymbol} on ${activeTvTf.slotName} for DexterLab SMT divergence.`,
               )
             }
-            className="px-2.5 py-1 rounded text-[11px] font-mono bg-[#070b12] border border-slate-700 text-slate-300 hover:text-amber-200 hover:border-amber-500/40 cursor-pointer"
+            className="ac-glass-btn px-2.5 py-1 rounded-lg text-[11px] font-mono text-amber-700 dark:text-amber-300 cursor-pointer"
           >
             Check SMT Pair
           </button>
@@ -957,7 +1535,7 @@ export function IctDexterView({
                 }]. What is the exact execution call (POI, Entry, SL, TP1/TP2/TP3, R:R) or should we wait?`,
               )
             }
-            className="px-2.5 py-1 rounded text-[11px] font-mono bg-[#070b12] border border-slate-700 text-emerald-300 hover:border-emerald-500/45 cursor-pointer"
+            className="ac-glass-btn px-2.5 py-1 rounded-lg text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A] cursor-pointer"
           >
             {isM1Ready ? '1M Verdict: What Do We Do?' : 'Ask Action Plan'}
           </button>
@@ -973,12 +1551,12 @@ export function IctDexterView({
             value={copilotInput}
             onChange={(e) => setCopilotInput(e.target.value)}
             placeholder={`Talk to JARVIS about ${tvSymbol} on ${activeTvTf.slotName} (e.g. "Step down to 15M" or "We're at 1M, what do we execute?")...`}
-            className="flex-1 bg-[#070b12] border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400"
+            className="flex-1 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
           />
           <button
             type="submit"
             disabled={copilotLoading || !copilotInput.trim()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+            className="ac-primary-btn inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
           >
             <Send className="w-3.5 h-3.5" aria-hidden="true" />
             {copilotLoading ? 'Analyzing...' : 'Send'}
@@ -986,15 +1564,384 @@ export function IctDexterView({
         </form>
       </section>
 
+      {/* IPDA Algorithmic Engine & Persistent Per-Asset Dossier */}
+      <section
+        data-testid="ipda-asset-dossier-panel"
+        className="ac-surface rounded-2xl p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-black/[0.08] dark:border-white/[0.08]">
+          <div className="flex items-center gap-2.5">
+            <History className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                IPDA Engine &amp; Persistent Asset Memory ({normalizeTradingViewSymbol(tvSymbol)})
+              </h3>
+              <p className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5">
+                Tracks Smart Money intent from Analysis #1 upward, evaluates TP1/TP2/TP3 vs SL outcomes, and learns whether delivery remains in line with analysis.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={openPrefilledThesisForm}
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              Save Thesis to Memory
+            </button>
+            <button
+              type="button"
+              disabled={verifyingOutcomes}
+              onClick={() => void handleVerifyAssetOutcomes(tvSymbol)}
+              className="ac-primary-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${verifyingOutcomes ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {verifyingOutcomes ? 'Auditing Live Delivery...' : 'Verify Outcomes & Learn Now'}
+            </button>
+          </div>
+        </div>
+
+        {/* IPDA Time Engine + 20/40/60-Day Dealing Matrix */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-5 ac-surface-muted p-3 rounded-xl space-y-2 text-xs font-mono">
+            <div className="flex items-center justify-between">
+              <span className="text-[#2A8556] dark:text-[#5DBE8A] uppercase tracking-wider font-semibold flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5" aria-hidden="true" />
+                IPDA Time &amp; Quarterly Engine
+              </span>
+              <span className="text-[11px] text-[#646D67] dark:text-[#8E9892]">{ipdaTimeLive.nyHourMinute}</span>
+            </div>
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <div>
+                <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Macro Quarter</div>
+                <div className="text-[#161B18] dark:text-[#E8ECE9]">{ipdaTimeLive.macroQuarter}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">AMDX Phase / Block</div>
+                <div className="text-amber-700 dark:text-amber-300">{ipdaTimeLive.quarterlyPhase} · {ipdaTimeLive.ninetyMinBlock}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Macro Window</div>
+                <div className="text-[#2A8556] dark:text-[#5DBE8A]">{ipdaTimeLive.activeMacroWindow ?? 'Inter-Macro Transition'}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Delivery Mode</div>
+                <div className="text-teal-700 dark:text-cyan-200">{ipdaTimeLive.sessionProfileMode}</div>
+              </div>
+            </div>
+            {ipdaTimeLive.cautionFlags.length > 0 && (
+              <div className="text-[11px] text-amber-700 dark:text-amber-300 pt-1 border-t border-black/[0.08] dark:border-white/[0.08]">
+                {ipdaTimeLive.cautionFlags.join(' ')}
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-7 ac-surface-muted p-3 rounded-xl space-y-2 text-xs font-mono">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#2A8556] dark:text-[#5DBE8A] uppercase tracking-wider font-semibold">
+                IPDA 20 / 40 / 60-Day Dealing Ranges
+              </span>
+              {latestLiveSnap?.ipdaLookback && (
+                <span className="text-[11px] text-[#646D67] dark:text-[#8E9892]">
+                  Daily FVGs Open: <span className="text-[#2A8556] dark:text-[#5DBE8A]">{latestLiveSnap.ipdaLookback.openDailyFvgCount}</span>
+                </span>
+              )}
+            </div>
+            {!latestLiveSnap?.ipdaLookback ? (
+              <div className="text-[#646D67] dark:text-[#8E9892] py-2">
+                Capture or load live candles to compute 20/40/60-day IPDA dealing ranges for {tvSymbol}.
+              </div>
+            ) : (
+              <>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] tabular-nums">
+                    <thead>
+                      <tr className="text-[#646D67] dark:text-[#8E9892] border-b border-black/[0.08] dark:border-white/[0.08]">
+                        <th className="py-1 text-left font-medium">Window</th>
+                        <th className="py-1 text-right font-medium">Low (SSL)</th>
+                        <th className="py-1 text-right font-medium">50% EQ</th>
+                        <th className="py-1 text-right font-medium">High (BSL)</th>
+                        <th className="py-1 text-right font-medium">Zone</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
+                      {latestLiveSnap.ipdaLookback.windows.map((w) => (
+                        <tr key={w.lookbackDays}>
+                          <td className="py-1 text-[#161B18] dark:text-[#E8ECE9]">{w.lookbackDays}D Range</td>
+                          <td className="py-1 text-right text-[#646D67] dark:text-[#CBD3CE]">{w.low}</td>
+                          <td className="py-1 text-right text-teal-700 dark:text-cyan-300">{w.equilibrium50}</td>
+                          <td className="py-1 text-right text-[#646D67] dark:text-[#CBD3CE]">{w.high}</td>
+                          <td
+                            className={`py-1 text-right font-semibold ${
+                              w.zone === 'DISCOUNT'
+                                ? 'text-[#2A8556] dark:text-emerald-400'
+                                : w.zone === 'PREMIUM'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {w.zone} ({w.positionPct}%)
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="text-[11px] text-[#353C38] dark:text-[#CBD3CE] pt-1 border-t border-black/[0.08] dark:border-white/[0.08]">
+                  {latestLiveSnap.ipdaLookback.dominantDrawNote}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Inline Manual / Quant Thesis Logger */}
+        {showLogThesisForm && (
+          <form
+            onSubmit={handleSaveThesisToMemory}
+            className="ac-surface-muted p-3 rounded-xl space-y-3 text-xs font-mono"
+          >
+            <div className="text-[#161B18] dark:text-[#E8ECE9] font-semibold">
+              Save Tracked IPDA Thesis for {normalizeTradingViewSymbol(tvSymbol)}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div>
+                <label htmlFor="thesis-bias" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+                  Bias
+                </label>
+                <select
+                  id="thesis-bias"
+                  value={thesisBias}
+                  onChange={(e) => setThesisBias(e.target.value as 'BULLISH' | 'BEARISH')}
+                  className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9]"
+                >
+                  <option value="BULLISH">BULLISH</option>
+                  <option value="BEARISH">BEARISH</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="thesis-entry" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+                  Entry
+                </label>
+                <input
+                  id="thesis-entry"
+                  type="number"
+                  step="any"
+                  required
+                  value={thesisEntry}
+                  onChange={(e) => setThesisEntry(e.target.value)}
+                  className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9] tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="thesis-sl" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+                  Hard SL
+                </label>
+                <input
+                  id="thesis-sl"
+                  type="number"
+                  step="any"
+                  required
+                  value={thesisSl}
+                  onChange={(e) => setThesisSl(e.target.value)}
+                  className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9] tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="thesis-tp1" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+                  TP1 (-1.0 SD)
+                </label>
+                <input
+                  id="thesis-tp1"
+                  type="number"
+                  step="any"
+                  value={thesisTp1}
+                  onChange={(e) => setThesisTp1(e.target.value)}
+                  className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9] tabular-nums"
+                />
+              </div>
+              <div>
+                <label htmlFor="thesis-tp2" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+                  TP2 (-2.0 SD)
+                </label>
+                <input
+                  id="thesis-tp2"
+                  type="number"
+                  step="any"
+                  value={thesisTp2}
+                  onChange={(e) => setThesisTp2(e.target.value)}
+                  className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9] tabular-nums"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={thesisNotes}
+                onChange={(e) => setThesisNotes(e.target.value)}
+                placeholder="Smart Money narrative / POI / liquidity context..."
+                className="flex-1 min-w-[220px] bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-[#161B18] dark:text-[#E8ECE9]"
+              />
+              <button
+                type="submit"
+                disabled={savingThesis}
+                className="ac-primary-btn px-3 py-1.5 rounded-lg cursor-pointer"
+              >
+                {savingThesis ? 'Saving...' : 'Record to Asset Memory'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {verifyFeedback && (
+          <div role="status" className="p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/35 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
+            {verifyFeedback}
+          </div>
+        )}
+
+        {/* Tracked Assets Selector */}
+        {allSummaries.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-mono">
+            <span className="text-[#646D67] dark:text-[#8E9892] mr-1">Tracked Assets:</span>
+            {allSummaries.map((s) => (
+              <button
+                key={s.symbol}
+                type="button"
+                onClick={() => handleTvSymbolChange(s.symbol)}
+                className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                  normalizeTradingViewSymbol(tvSymbol) === s.symbol
+                    ? 'bg-[#1C211E] text-white border-[#1C211E] dark:bg-[#2C322E] dark:border-[#5DBE8A]/45 dark:text-[#E8ECE9]'
+                    : 'ac-glass-btn'
+                }`}
+              >
+                {s.symbol} ({s.analysesCount})
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Dossier Content */}
+        {!dossier || dossier.analyses.length === 0 ? (
+          <div className="ac-surface-muted p-3 rounded-xl text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
+            No historical analyses stored yet for {normalizeTradingViewSymbol(tvSymbol)}. Run the 10-Section Analysis or click &ldquo;Save Thesis to Memory&rdquo; to start tracking Smart Money continuity for this asset.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <div className="ac-surface-muted p-3 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+              <div className="space-y-0.5">
+                <div className="text-[#646D67] dark:text-[#8E9892]">
+                  Running Smart Money Thesis ({dossier.analyses.length} analyses tracked · Last Price:{' '}
+                  <span className="text-[#161B18] dark:text-[#E8ECE9]">{dossier.lastKnownPrice ?? 'n/a'}</span>):
+                </div>
+                <div className="text-teal-700 dark:text-cyan-200">{dossier.dominantSmartMoneyThesis}</div>
+              </div>
+              <span
+                className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold ${
+                  dossier.currentIpdaAlignment === 'IN_LINE_WITH_ANALYSIS'
+                    ? 'bg-emerald-500/15 text-[#2A8556] dark:text-emerald-300 border-emerald-500/40'
+                    : dossier.currentIpdaAlignment === 'PARTIAL_RETRACTION'
+                      ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/40'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                }`}
+              >
+                {dossier.currentIpdaAlignment}
+              </span>
+            </div>
+
+            {dossier.lessonsLearned.length > 0 && (
+              <div className="ac-surface-muted p-3 rounded-xl space-y-1 text-xs font-mono">
+                <div className="text-[#2A8556] dark:text-[#5DBE8A] text-[11px] uppercase tracking-wider font-semibold">
+                  Learned Algorithmic Lessons ({dossier.symbol})
+                </div>
+                {dossier.lessonsLearned.slice(0, 4).map((lesson, idx) => (
+                  <div key={idx} className="text-[#161B18] dark:text-[#E8ECE9]">
+                    • {lesson}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+              {dossier.analyses.map((rec) => (
+                <div
+                  key={rec.id}
+                  className="ac-surface-muted p-3 rounded-xl space-y-1.5 text-xs font-mono"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[11px] ${
+                          rec.bias === 'BULLISH'
+                            ? 'bg-emerald-500/15 text-[#2A8556] dark:text-emerald-300'
+                            : rec.bias === 'BEARISH'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
+                              : 'bg-black/5 dark:bg-white/5 text-[#646D67] dark:text-[#8E9892]'
+                        }`}
+                      >
+                        {rec.bias}
+                      </span>
+                      <span className="text-[#161B18] dark:text-[#E8ECE9]">{rec.scenario}</span>
+                      <span className="text-[#646D67] dark:text-[#8E9892]">
+                        [{rec.timeframesCaptured.join('->')}] · NY {rec.nyTime}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded-lg border text-[11px] ${
+                          rec.outcomeStatus === 'SL_HIT'
+                            ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                            : rec.outcomeStatus === 'ACTIVE_MONITORING'
+                              ? 'bg-sky-500/15 text-sky-700 dark:text-sky-200 border-sky-500/40'
+                              : 'bg-emerald-500/15 text-[#2A8556] dark:text-emerald-300 border-emerald-500/40'
+                        }`}
+                      >
+                        {rec.outcomeStatus}
+                        {rec.realizedR !== null ? ` (${rec.realizedR >= 0 ? '+' : ''}${rec.realizedR}R)` : ''}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Delete analysis ${rec.id}`}
+                        onClick={() => void handleDeleteAnalysisRecord(rec.id)}
+                        className="text-[#646D67] dark:text-[#8E9892] hover:text-rose-500 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="text-[#353C38] dark:text-[#CBD3CE] tabular-nums">
+                    Entry: <span className="text-teal-700 dark:text-cyan-300">{rec.entryPrice ?? 'n/a'}</span> · SL:{' '}
+                    <span className="text-rose-600 dark:text-rose-300">{rec.stopLoss ?? 'n/a'}</span> · TP1:{' '}
+                    <span className="text-[#2A8556] dark:text-emerald-300">{rec.tp1 ?? 'n/a'}</span> · TP2:{' '}
+                    <span className="text-[#2A8556] dark:text-emerald-300">{rec.tp2 ?? 'n/a'}</span> · Alignment:{' '}
+                    <span className="text-amber-700 dark:text-amber-300">{rec.stillInLineWithAnalysis}</span>
+                    {rec.slMechanism !== 'NONE' ? ` (${rec.slMechanism})` : ''}
+                  </div>
+
+                  {rec.learningReflection && (
+                    <div className="text-[#646D67] dark:text-[#8E9892] leading-relaxed pt-1 border-t border-black/[0.06] dark:border-white/[0.06]">
+                      IPDA Audit: {rec.learningReflection}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
       {/* Multimodal Chart Stack Analyst (Monthly -> 1M / 30S) */}
-      <section className="p-5 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/80">
+      <section className="ac-surface rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-black/[0.08] dark:border-white/[0.08]">
           <div>
-            <h3 className="text-sm font-semibold text-slate-100">
-              Multi-Timeframe Chart Stack Analyst (10-Section Master Standard Analysis)
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+              Multi-Timeframe Chart Stack Analyst (10-Section + 9.5 Master Standard Analysis)
             </h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Captured top-down stack ({frames.length} timeframes). Click &ldquo;Auto-Scan All 8 TFs&rdquo; or step through Monthly -&gt; 1M above, then run the 10-Section report.
+            <p className="text-xs text-[#646D67] dark:text-[#8E9892] mt-0.5">
+              Captured top-down stack ({frames.length} timeframes). Click &ldquo;Auto-Scan All 8 TFs&rdquo; or step through Monthly -&gt; 1M above, then run the 10-Section + 9.5 report.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1005,7 +1952,7 @@ export function IctDexterView({
               id="chart-slot-tf"
               value={selectedSlotTf}
               onChange={(e) => setSelectedSlotTf(e.target.value)}
-              className="bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               {TIMEFRAME_OPTIONS.map((tf) => (
                 <option key={tf} value={tf}>
@@ -1013,8 +1960,8 @@ export function IctDexterView({
                 </option>
               ))}
             </select>
-            <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 cursor-pointer whitespace-nowrap">
-              <ImagePlus className="w-3.5 h-3.5 text-cyan-300" aria-hidden="true" />
+            <label className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap">
+              <ImagePlus className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
               Attach Chart
               <input type="file" accept="image/*" onChange={handleAddChartImage} className="sr-only" />
             </label>
@@ -1022,7 +1969,7 @@ export function IctDexterView({
               <button
                 type="button"
                 onClick={() => setFrames([])}
-                className="px-2.5 py-1.5 rounded-md text-xs font-medium bg-[#070b12] border border-slate-700 text-slate-300 hover:text-rose-300 hover:border-rose-500/40 cursor-pointer whitespace-nowrap"
+                className="ac-glass-btn px-2.5 py-1.5 rounded-xl text-xs font-medium hover:text-rose-500 cursor-pointer whitespace-nowrap"
               >
                 Clear Stack
               </button>
@@ -1031,7 +1978,7 @@ export function IctDexterView({
               type="button"
               disabled={frames.length === 0 || aiLoading}
               onClick={() => void handleAnalyzeChartStack()}
-              className="px-4 py-1.5 rounded-md text-xs font-medium bg-cyan-500/15 text-cyan-200 border border-cyan-500/40 hover:bg-cyan-500/25 disabled:opacity-45 cursor-pointer whitespace-nowrap"
+              className="ac-primary-btn px-4 py-1.5 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer whitespace-nowrap"
             >
               {aiLoading ? 'Running Master Analysis...' : 'Run 10-Section Analysis'}
             </button>
@@ -1040,14 +1987,14 @@ export function IctDexterView({
 
         <div className="flex flex-wrap gap-3">
           {frames.length === 0 ? (
-            <div className="text-xs text-slate-400 font-mono">
+            <div className="text-xs text-[#646D67] dark:text-[#8E9892] font-mono">
               NO_TRADE_WAIT: Use &ldquo;Start Top-Down (Monthly)&rdquo;, &ldquo;Auto-Scan All 8 TFs&rdquo;, Ctrl+V paste, or Attach Chart to build your HTF-&gt;LTF stack.
             </div>
           ) : (
             frames.map((frame) => (
               <div
                 key={frame.id}
-                className="w-44 rounded-md bg-[#070b12] border border-slate-800 overflow-hidden"
+                className="w-44 rounded-xl bg-[#0B100E] border border-black/15 dark:border-white/15 overflow-hidden"
               >
                 <img
                   src={frame.previewUrl}
@@ -1055,7 +2002,7 @@ export function IctDexterView({
                   className="w-full h-24 object-cover"
                 />
                 <div className="px-2.5 py-1.5 flex items-center justify-between text-xs font-mono">
-                  <span className="text-cyan-300">
+                  <span className="text-[#5DBE8A]">
                     {frame.timeframe}
                     {frame.capturedAtNy ? ` · ${frame.capturedAtNy}` : ''}
                   </span>
@@ -1063,7 +2010,7 @@ export function IctDexterView({
                     type="button"
                     aria-label={`Remove ${frame.timeframe} chart`}
                     onClick={() => setFrames((prev) => prev.filter((f) => f.id !== frame.id))}
-                    className="text-slate-400 hover:text-rose-400 cursor-pointer"
+                    className="text-[#8E9892] hover:text-rose-400 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   </button>
@@ -1074,7 +2021,7 @@ export function IctDexterView({
         </div>
 
         <div>
-          <label htmlFor="ict-ai-notes" className="block text-xs text-slate-400 mb-1">
+          <label htmlFor="ict-ai-notes" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
             Session / SMT Divergence / Scenario Context Notes (optional)
           </label>
           <input
@@ -1083,58 +2030,33 @@ export function IctDexterView({
             value={aiNotes}
             onChange={(e) => setAiNotes(e.target.value)}
             placeholder="e.g., NY AM open extended 2.0-2.5 STDV, Class A ES SMT divergence at 09:35..."
-            className="w-full bg-[#070b12] border border-slate-700/80 rounded-md px-3 py-2 text-xs font-mono text-slate-100"
+            className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
           />
         </div>
 
         {aiError && (
           <div
             role="alert"
-            className="p-3 rounded bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 font-mono"
+            className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 font-mono"
           >
             {aiError}
           </div>
         )}
 
         {aiReport && (
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs font-mono">
-              <span className="text-cyan-300 uppercase tracking-wider">
-                Master Standard Analysis Output ({tvSymbol})
-              </span>
-              <button
-                type="button"
-                onClick={() => void handleCopyReport()}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#070b12] border border-slate-700 text-slate-300 hover:text-cyan-200 cursor-pointer"
-              >
-                {copiedReport ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-                    Copy Report
-                  </>
-                )}
-              </button>
-            </div>
-            <pre
-              data-testid="ict-master-analysis-output"
-              className="p-4 rounded-md bg-[#070b12] border border-slate-800 text-xs font-mono text-slate-200 whitespace-pre-wrap leading-relaxed max-h-[540px] overflow-y-auto"
-            >
-              {aiReport}
-            </pre>
-          </div>
+          <MasterStandardReport
+            rawMarkdown={aiReport}
+            symbol={tvSymbol}
+            timeframesCaptured={frames.map((f) => f.timeframe)}
+          />
         )}
       </section>
 
       {/* Deterministic Quantitative Inputs & Run Engine */}
-      <section className="p-4 rounded-lg bg-[#0d1421] border border-sky-500/25 space-y-4">
+      <section className="ac-surface rounded-2xl p-4 space-y-4">
         <div className="grid grid-cols-2 md:grid-cols-7 gap-3 items-end">
           <div>
-            <label htmlFor="ict-symbol" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-symbol" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               Quant Symbol
             </label>
             <input
@@ -1142,18 +2064,18 @@ export function IctDexterView({
               type="text"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div>
-            <label htmlFor="ict-timeframe" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-timeframe" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               Quant TF
             </label>
             <select
               id="ict-timeframe"
               value={timeframe}
               onChange={(e) => setTimeframe(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               {['1M', '5M', '15M', '1H', '4H', 'Daily'].map((tf) => (
                 <option key={tf} value={tf}>
@@ -1163,21 +2085,21 @@ export function IctDexterView({
             </select>
           </div>
           <div>
-            <label htmlFor="ict-bias" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-bias" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               HTF Bias
             </label>
             <select
               id="ict-bias"
               value={htfBias}
               onChange={(e) => setHtfBias(e.target.value as Bias)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               <option value="BEARISH">BEARISH</option>
               <option value="BULLISH">BULLISH</option>
             </select>
           </div>
           <div>
-            <label htmlFor="ict-anchor-high" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-anchor-high" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               Anchor High
             </label>
             <input
@@ -1186,11 +2108,11 @@ export function IctDexterView({
               step="any"
               value={anchorHighInput}
               onChange={(e) => setAnchorHighInput(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div>
-            <label htmlFor="ict-anchor-low" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-anchor-low" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               Anchor Low
             </label>
             <input
@@ -1199,11 +2121,11 @@ export function IctDexterView({
               step="any"
               value={anchorLowInput}
               onChange={(e) => setAnchorLowInput(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div>
-            <label htmlFor="ict-sl-buffer" className="block text-xs text-slate-400 mb-1">
+            <label htmlFor="ict-sl-buffer" className="block text-xs text-[#646D67] dark:text-[#8E9892] mb-1">
               SL Buffer
             </label>
             <input
@@ -1212,7 +2134,7 @@ export function IctDexterView({
               step="any"
               value={slBufferInput}
               onChange={(e) => setSlBufferInput(e.target.value)}
-              className="w-full bg-[#070b12] border border-slate-700 rounded-md px-2.5 py-1.5 text-xs font-mono tabular-nums text-slate-100"
+              className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
           <div>
@@ -1220,7 +2142,7 @@ export function IctDexterView({
               type="button"
               disabled={engineLoading}
               onClick={() => void runQuantitativeEngine()}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-sky-500/15 text-sky-200 border border-sky-500/45 hover:bg-sky-500/25 cursor-pointer whitespace-nowrap"
+              className="w-full ac-primary-btn inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer whitespace-nowrap"
             >
               <Calculator className="w-3.5 h-3.5" aria-hidden="true" />
               {engineLoading ? 'Computing...' : 'Calculate Levels'}
@@ -1231,7 +2153,7 @@ export function IctDexterView({
         {engineError && (
           <div
             role="alert"
-            className="p-2.5 rounded bg-rose-500/10 border border-rose-500/35 text-xs text-rose-200 font-mono"
+            className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs text-rose-700 dark:text-rose-200 font-mono"
           >
             {engineError}
           </div>
@@ -1240,24 +2162,24 @@ export function IctDexterView({
 
       {/* Candlestick + DexterLab SD Chart & Execution Plan */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
-        <section className="xl:col-span-7 p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-3">
+        <section className="xl:col-span-7 ac-surface rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between text-xs">
-            <h3 className="font-semibold text-slate-200">
+            <h3 className="font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
               {symbol} ({timeframe}) Price Delivery &amp; SD Projection Overlay
             </h3>
             {analysis && (
-              <span className="inline-flex items-center gap-1.5 font-mono text-cyan-300">
+              <span className="inline-flex items-center gap-1.5 font-mono text-[#2A8556] dark:text-[#5DBE8A]">
                 {analysis.verdict === 'BULLISH' ? (
-                  <TrendingUp className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" />
+                  <TrendingUp className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
                 ) : (
-                  <TrendingDown className="w-3.5 h-3.5 text-rose-400" aria-hidden="true" />
+                  <TrendingDown className="w-3.5 h-3.5 text-rose-500" aria-hidden="true" />
                 )}
                 Verdict: {analysis.verdict} · Confluence {analysis.confluenceScore}/10
               </span>
             )}
           </div>
 
-          <div className="rounded bg-[#070b12] border border-slate-800/80 p-2 overflow-x-auto">
+          <div className="rounded-xl bg-[#0B100E] border border-black/15 dark:border-white/10 p-2 overflow-x-auto">
             <svg
               data-testid="ict-sd-chart"
               viewBox={`0 0 ${chartGeometry.width} ${chartGeometry.height}`}
@@ -1375,48 +2297,48 @@ export function IctDexterView({
           </div>
         </section>
 
-        <section className="xl:col-span-5 p-4 rounded-lg bg-[#0d1421] border border-slate-800/90 space-y-4">
-          <h3 className="text-sm font-semibold text-slate-200 pb-2 border-b border-slate-800/80">
+        <section className="xl:col-span-5 ac-surface rounded-2xl p-4 space-y-4">
+          <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9] pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
             ICT 2022 Execution &amp; DexterLab Targets
           </h3>
 
           {!analysis ? (
-            <div className="py-8 text-xs text-slate-400">
+            <div className="py-8 text-xs text-[#646D67] dark:text-[#8E9892]">
               Click &ldquo;Calculate Levels&rdquo; or load a sample dataset to inspect ICT stages, SD levels, and R:R targets.
             </div>
           ) : (
             <div className="space-y-4 text-xs">
               <div className="grid grid-cols-2 gap-2 font-mono">
-                <div className="p-2 rounded bg-[#070b12] border border-slate-800 flex justify-between">
-                  <span className="text-slate-400">1. Sweep</span>
+                <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                  <span className="text-[#646D67] dark:text-[#8E9892]">1. Sweep</span>
                   <span
                     className={
-                      analysis.ictStages.liquiditySweep ? 'text-emerald-400' : 'text-slate-500'
+                      analysis.ictStages.liquiditySweep ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'
                     }
                   >
                     {analysis.ictStages.liquiditySweep ? 'CONFIRMED' : 'PENDING'}
                   </span>
                 </div>
-                <div className="p-2 rounded bg-[#070b12] border border-slate-800 flex justify-between">
-                  <span className="text-slate-400">2. Displacement</span>
+                <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                  <span className="text-[#646D67] dark:text-[#8E9892]">2. Displacement</span>
                   <span
                     className={
-                      analysis.ictStages.displacement ? 'text-emerald-400' : 'text-slate-500'
+                      analysis.ictStages.displacement ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'
                     }
                   >
                     {analysis.ictStages.displacement ? 'CONFIRMED' : 'PENDING'}
                   </span>
                 </div>
-                <div className="p-2 rounded bg-[#070b12] border border-slate-800 flex justify-between">
-                  <span className="text-slate-400">3. MSS</span>
-                  <span className={analysis.ictStages.mss ? 'text-emerald-400' : 'text-slate-500'}>
+                <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                  <span className="text-[#646D67] dark:text-[#8E9892]">3. MSS</span>
+                  <span className={analysis.ictStages.mss ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'}>
                     {analysis.ictStages.mss ? 'CONFIRMED' : 'PENDING'}
                   </span>
                 </div>
-                <div className="p-2 rounded bg-[#070b12] border border-slate-800 flex justify-between">
-                  <span className="text-slate-400">4. FVG / OTE</span>
+                <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                  <span className="text-[#646D67] dark:text-[#8E9892]">4. FVG / OTE</span>
                   <span
-                    className={analysis.ictStages.fvgOte ? 'text-emerald-400' : 'text-slate-500'}
+                    className={analysis.ictStages.fvgOte ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'}
                   >
                     {analysis.ictStages.fvgOte ? 'CONFIRMED' : 'PENDING'}
                   </span>
@@ -1426,60 +2348,60 @@ export function IctDexterView({
               {analysis.executionPlan && analysis.dexterlabSd && (
                 <table className="w-full font-mono tabular-nums text-xs">
                   <thead>
-                    <tr className="text-slate-400 border-b border-slate-800">
+                    <tr className="text-[#646D67] dark:text-[#8E9892] border-b border-black/[0.08] dark:border-white/[0.08]">
                       <th className="py-1.5 text-left font-medium">Level</th>
                       <th className="py-1.5 text-right font-medium">Price</th>
                       <th className="py-1.5 text-right font-medium">Context / R:R</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-800/60">
+                  <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
                     <tr>
-                      <td className="py-1.5 text-slate-300">Entry (FVG CE / OTE)</td>
-                      <td className="py-1.5 text-right text-cyan-300">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Entry (FVG CE / OTE)</td>
+                      <td className="py-1.5 text-right text-teal-700 dark:text-cyan-300">
                         {analysis.executionPlan.entry}
                       </td>
-                      <td className="py-1.5 text-right text-slate-400">
+                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">
                         OTE {analysis.dexterlabSd.ote705}
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 text-slate-300">Hard Stop Loss</td>
-                      <td className="py-1.5 text-right text-rose-400">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Hard Stop Loss</td>
+                      <td className="py-1.5 text-right text-rose-600 dark:text-rose-400">
                         {analysis.executionPlan.stopLoss}
                       </td>
-                      <td className="py-1.5 text-right text-slate-400">Invalidation</td>
+                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Invalidation</td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 text-slate-300">TP1 (-1.0 SD)</td>
-                      <td className="py-1.5 text-right text-slate-100">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP1 (-1.0 SD)</td>
+                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
                         {analysis.executionPlan.tp1Neg1_0Sd}
                       </td>
-                      <td className="py-1.5 text-right text-emerald-400">
+                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
                         {analysis.executionPlan.rrTp1}R
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 text-slate-300">TP2 (-2.0 SD)</td>
-                      <td className="py-1.5 text-right text-slate-100">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP2 (-2.0 SD)</td>
+                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
                         {analysis.executionPlan.tp2Neg2_0Sd}
                       </td>
-                      <td className="py-1.5 text-right text-emerald-400">
+                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
                         {analysis.executionPlan.rrTp2}R
                       </td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 text-slate-300">Extended (-2.5 SD)</td>
-                      <td className="py-1.5 text-right text-slate-100">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Extended (-2.5 SD)</td>
+                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
                         {analysis.executionPlan.tp2ExtNeg2_5Sd}
                       </td>
-                      <td className="py-1.5 text-right text-slate-400">Terminus</td>
+                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Terminus</td>
                     </tr>
                     <tr>
-                      <td className="py-1.5 text-slate-300">Runner (-4.0 SD)</td>
-                      <td className="py-1.5 text-right text-slate-100">
+                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Runner (-4.0 SD)</td>
+                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
                         {analysis.executionPlan.runnerNeg4_0Sd}
                       </td>
-                      <td className="py-1.5 text-right text-emerald-400">
+                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
                         {analysis.executionPlan.rrRunner}R
                       </td>
                     </tr>
@@ -1487,14 +2409,223 @@ export function IctDexterView({
                 </table>
               )}
 
-              <div className="pt-2 border-t border-slate-800/70 text-slate-300">
-                <span className="text-slate-400">Invalidation: </span>
-                <span className="font-mono text-rose-300">{analysis.invalidation}</span>
+              <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] text-[#353C38] dark:text-[#CBD3CE]">
+                <span className="text-[#646D67] dark:text-[#8E9892]">Invalidation: </span>
+                <span className="font-mono text-rose-600 dark:text-rose-300">{analysis.invalidation}</span>
               </div>
             </div>
           )}
         </section>
       </div>
+
+      {/* Synced Day-Trader-Skill Quant Gate, 10,000-Path Time Machine & Algorithmic ICT Telemetry */}
+      <section
+        data-testid="day-trader-skill-panel"
+        className="ac-surface rounded-2xl p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-black/[0.08] dark:border-white/[0.08]">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                Day-Trader-Skill Quant Gate &amp; Monte Carlo Time Machine
+              </h3>
+              <p className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5">
+                {skillStatus?.installed
+                  ? `Synced (${skillStatus.skillsCount}/11 skills · ${skillStatus.pythonVersion ?? 'Python 3'}) — Seeded bar-ratio simulation, ≤ 1.00% Risk Firewall & Catalyst CLI.`
+                  : 'Seeded bar-ratio simulation & ≤ 1.00% Risk Firewall.'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="dts-budget" className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
+              Budget ($)
+            </label>
+            <input
+              id="dts-budget"
+              type="number"
+              min={100}
+              step={100}
+              value={accountBudgetInput}
+              onChange={(e) => setAccountBudgetInput(e.target.value)}
+              className="w-24 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-xs font-mono tabular-nums text-[#161B18] dark:text-[#E8ECE9]"
+            />
+            <button
+              type="button"
+              disabled={simLoading || candles.length < 10}
+              onClick={() => void runDayTraderSimulation()}
+              className="ac-primary-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium disabled:opacity-45 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${simLoading ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {simLoading ? 'Simulating...' : 'Run Time Machine & Risk Gate'}
+            </button>
+          </div>
+        </div>
+
+        {/* Algorithmic ICT Detections from Active Live Feed */}
+        {latestLiveSnap?.primary?.ictDossier && (
+          <div className="ac-surface-muted p-3 rounded-xl text-xs font-mono space-y-1">
+            <div className="text-[#2A8556] dark:text-[#5DBE8A] text-[11px] uppercase tracking-wider font-semibold">
+              Algorithmic Structural Telemetry ({tvSymbol} · {latestLiveSnap.primary.ictDossier.timeframe})
+            </div>
+            <div className="text-[#161B18] dark:text-[#E8ECE9] leading-relaxed break-words">
+              {latestLiveSnap.primary.ictDossier.summaryLine}
+            </div>
+          </div>
+        )}
+
+        {simError && (
+          <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-700 dark:text-rose-200">
+            {simError}
+          </div>
+        )}
+
+        {dayTraderSuite && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs font-mono">
+            <div className="lg:col-span-5 ac-surface-muted p-3 rounded-xl space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <span className="text-[#161B18] dark:text-[#E8ECE9] uppercase tracking-wider font-semibold">
+                    Pre-Trade Risk Firewall
+                  </span>
+                  {dayTraderSuite.bracketLabel && (
+                    <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] mt-0.5">{dayTraderSuite.bracketLabel}</div>
+                  )}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-lg border font-semibold shrink-0 ${
+                    dayTraderSuite.riskGate.verdict === 'PASS'
+                      ? 'bg-emerald-500/15 text-[#2A8556] dark:text-emerald-300 border-emerald-500/45'
+                      : 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/45'
+                  }`}
+                >
+                  {dayTraderSuite.riskGate.verdict}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-2 tabular-nums">
+                <div>
+                  <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Recommended Size</div>
+                  <div className="text-teal-700 dark:text-cyan-200 font-semibold">
+                    {dayTraderSuite.riskGate.recommendedUnits} units
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Notional / Cap</div>
+                  <div className="text-[#161B18] dark:text-[#E8ECE9]">
+                    ${dayTraderSuite.riskGate.notionalUsd} ({dayTraderSuite.riskGate.limitingFactor})
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Worst-Case Loss</div>
+                  <div className="text-rose-600 dark:text-rose-300">
+                    -${dayTraderSuite.riskGate.worstCaseLossUsd} ({dayTraderSuite.riskGate.maxRiskPct}%)
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Target R:R</div>
+                  <div className="text-[#2A8556] dark:text-emerald-300">{dayTraderSuite.riskGate.rewardToRisk}:1</div>
+                </div>
+              </div>
+              <div className="text-[11px] text-[#646D67] dark:text-[#8E9892] pt-1 border-t border-black/[0.08] dark:border-white/[0.08]">
+                {dayTraderSuite.riskGate.reasons.join(' ')}
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 ac-surface-muted p-3 rounded-xl space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[#161B18] dark:text-[#E8ECE9] uppercase tracking-wider font-semibold">
+                  Monte Carlo Time Machine ({dayTraderSuite.timeMachine.replays} paths · Seed {dayTraderSuite.timeMachine.seed})
+                </span>
+                <span className="text-[11px] text-teal-700 dark:text-cyan-300 tabular-nums">
+                  Avg R: {dayTraderSuite.timeMachine.averageR >= 0 ? '+' : ''}
+                  {dayTraderSuite.timeMachine.averageR}R · Break-even {dayTraderSuite.timeMachine.breakEvenNeedPct}%
+                </span>
+              </div>
+
+              {dayTraderSuite.timeMachine.ok ? (
+                <>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 tabular-nums">
+                    <div>
+                      <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Target First</div>
+                      <div className="text-[#2A8556] dark:text-emerald-300 font-semibold">
+                        {dayTraderSuite.timeMachine.targetFirstPct}%
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Stop First</div>
+                      <div className="text-rose-600 dark:text-rose-300 font-semibold">
+                        {dayTraderSuite.timeMachine.stopFirstPct}%
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">Unresolved</div>
+                      <div className="text-amber-700 dark:text-amber-300">{dayTraderSuite.timeMachine.neitherPct}%</div>
+                    </div>
+                    <div>
+                      <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">P05 / P95 Close</div>
+                      <div className="text-[#161B18] dark:text-[#E8ECE9]">
+                        {dayTraderSuite.timeMachine.p05Close} / {dayTraderSuite.timeMachine.p95Close}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-[#161B18] dark:text-[#E8ECE9]">{dayTraderSuite.timeMachine.verdict}</div>
+                </>
+              ) : (
+                <div className="text-amber-700 dark:text-amber-200">{dayTraderSuite.timeMachine.verdict}</div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Equity News / SEC Filings / Congress PTR CLI Bridge */}
+        <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="dts-research-ticker" className="text-[#646D67] dark:text-[#8E9892]">
+              US Equity Catalyst CLI:
+            </label>
+            <input
+              id="dts-research-ticker"
+              type="text"
+              value={researchTicker}
+              onChange={(e) => setResearchTicker(e.target.value.toUpperCase())}
+              placeholder="NVDA, AAPL"
+              className="w-28 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-[#161B18] dark:text-[#E8ECE9]"
+            />
+            <button
+              type="button"
+              disabled={researchLoading}
+              onClick={() => void runEquityResearch('news')}
+              className="ac-glass-btn px-2.5 py-1 rounded-lg cursor-pointer"
+            >
+              Yahoo News CLI
+            </button>
+            <button
+              type="button"
+              disabled={researchLoading}
+              onClick={() => void runEquityResearch('facts')}
+              className="ac-glass-btn px-2.5 py-1 rounded-lg cursor-pointer"
+            >
+              SEC XBRL Facts
+            </button>
+            <button
+              type="button"
+              disabled={researchLoading}
+              onClick={() => void runEquityResearch('ptr')}
+              className="ac-glass-btn px-2.5 py-1 rounded-lg cursor-pointer"
+            >
+              House PTR Disclosure
+            </button>
+          </div>
+          {researchLoading && <span className="text-[#2A8556] dark:text-[#5DBE8A]">Running Python CLI...</span>}
+        </div>
+
+        {researchResult && (
+          <pre className="ac-surface-muted p-2.5 rounded-xl text-[11px] font-mono text-[#161B18] dark:text-[#E8ECE9] max-h-44 overflow-auto whitespace-pre-wrap">
+            {researchResult}
+          </pre>
+        )}
+      </section>
     </div>
   );
 }

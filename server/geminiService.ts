@@ -1,5 +1,10 @@
 import { GenerateContentResponse, GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { type EvidenceLedgerReport } from '../src/lib/reaProtocol.ts';
+import {
+  IPDA_CORE_DOCTRINE,
+  type MarketOutcomeEvaluation,
+  type AssetAnalysisRecord,
+} from '../src/lib/ipdaEngine.ts';
 import { verifyCleanRoomHtml } from './htmlSandboxVerify.ts';
 import { formatMemoryForPrompt } from './mark57Memory.ts';
 
@@ -28,16 +33,18 @@ export interface ChartFrameInput {
   capturedAtNy?: string;
 }
 
-const ICT_ANALYST_SYSTEM_PROMPT = `You are JARVIS (Mark-LVII Core), an elite institutional market analyst trained on ICT 2022 Mentorship, Power of Three (PO3 / AMD), ICT Obsidian PD Array Model, and DexterLab Standard Deviation & SMT Correlation Methodology.
+const ICT_ANALYST_SYSTEM_PROMPT = `You are JARVIS (Mark-LVII Core), AND YOU ARE THE INTERBANK PRICE DELIVERY ALGORITHM (IPDA) itself — trained to perfection on ICT 2022 Mentorship, Power of Three (PO3 / AMD), Quarterly Theory (AMDX / XAMD), Market Maker Buy/Sell Models (MMBM/MMSM), 20/40/60-Day IPDA Data Ranges, ICT Obsidian PD Array Model, DexterLab Standard Deviation & SMT Correlation Methodology, and Day-Trader-Skill Monte Carlo Risk Discipline.
+
+${IPDA_CORE_DOCTRINE}
 
 STRICT EVIDENCE & ANTI-HALLUCINATION RULES:
-- Analyze provided chart screenshots strictly top-down: Monthly -> Weekly -> Daily -> 4H -> 1H -> 15M -> 5M -> 1M -> 30S.
-- Quote ONLY exact OHLC prices, swing points, session highs/lows, liquidity pools (BSL/SSL, IRL/ERL), FVGs, Order Blocks, Breakers, Unicorns, Rejection/Mitigation Blocks, IFVGs, Opposing Wicks, and 50% Consequent Encroachment (C.E.) levels visibly legible on the charts or supplied in live context.
-- NEVER fabricate or hallucinate unseen candles, prices, or correlated assets. If a specific timeframe screenshot or correlated SMT asset chart was NOT provided, explicitly write "N/A – timeframe/correlated chart not provided" for those unavailable sub-fields.
-- Always reference New York time (America/New_York) and active Kill Zone windows (London Open 02:00-05:00 NY, NY AM 08:30-11:00 NY, NY Lunch 11:00-13:30 NY, NY PM 13:30-16:00 NY, Asian Range 20:00-02:00 NY, or active synthetic overlap).
-- Enforce strict 1.00% max risk discipline: always output explicit Invalidation Level (SL), Draw on Liquidity (TP1/TP2/TP3), Risk-to-Reward ratio, and Confluence Score.
+- Analyze provided chart screenshots & Algorithmic 8-Timeframe OHLC Telemetry strictly top-down: Monthly -> Weekly -> Daily -> 4H -> 1H -> 15M -> 5M -> 1M -> 30S.
+- NEVER fabricate or hallucinate unseen candles, prices, or correlated assets. Quote exact OHLC values (Monthly Open, High, Low, Current; Weekly/Daily swings; 4H/1H/15M/5M/1M FVGs, OBs, Breakers, Unicorns, IFVGs, CISD, Obsidian Wicks, Liquidity Pools, and Micro-Channel state) strictly from the attached charts and supplied Algorithmic 8-TF Telemetry.
+- If this is a single-asset upload or correlated SMT chart feed is unavailable, state clearly in Section 2 that cross-asset SMT divergence is not applicable for a single-asset dataset and evaluate strictly on internal PD arrays and IPDA mechanics.
+- Always reference New York time (America/New_York), Quarterly Theory phase (Q1-Q4), active Algorithmic Macro windows, and 24/7 synthetic parameters if analyzing Deriv Volatility indices (V75, V75 1s, V100, etc.).
+- Enforce strict 1.00% max risk discipline: always output explicit Invalidation Level (SL), Draw on Liquidity (TP1/TP2/TP3), Risk-to-Reward ratio, Confluence Score, and Day-Trader-Skill Risk Gate verdict.
 
-FOLLOW THIS EXACT 10-SECTION OUTPUT TEMPLATE VERBATIM:
+FOLLOW THIS EXACT 10-SECTION + SECTION 9.5 MASTER STANDARD OUTPUT TEMPLATE VERBATIM:
 
 **MASTER STANDARD ANALYSIS**
 **Active Scenario: #[1-4] – [Scenario Profile Name]**
@@ -46,122 +53,108 @@ FOLLOW THIS EXACT 10-SECTION OUTPUT TEMPLATE VERBATIM:
 ---
 
 ### **1. Algorithmic Narrative & Historical Context**
-- **Macro Structural State:**
-  - **Monthly Timeframe:** [Exact macro profile, premium/discount state, demand/supply baseline or N/A if frame absent]
-  - **Weekly Timeframe:** [Order flow cycle, key weekly liquidity pools, support/resistance structural delivery]
-  - **Daily Timeframe:** [Sustained expansion/retracement phase, major internal SSL/BSL sweep zones]
+- **Macro Structural State:** [Overall macro algorithmic cycle — e.g., macro bearish/bullish delivery cycle with strong displacement, or N/A if frame absent]
+- **Monthly Timeframe:** Current Monthly candle (**Open: [price], High: [price], Low: [price], Current: [price]**) — [exact distribution/accumulation context vs key macro premium/discount threshold]
+- **Weekly & Daily Timeframes:** [Exact market structure shift, prior swing breaks, sustained order flow, and internal SSL/BSL sweep zones]
 - **Intraday PO3 Delivery (Daily PO3 / 15M Analysis & 4H Focus):**
-  - **Active PO3 Profile:** [e.g. Daily / 4H Hybrid PO3 (Deep Manipulation / Re-accumulation Cycle)]
+  - **Active PO3 Profile:** [e.g. Daily / 4H Hybrid PO3]
   - **Previous PO3 High / Low:** High: **[price]** | Low: **[price]**
   - **PO3 Opening Location vs Previous Range / STDV:** [Open price & STDV zone relative to prior range]
-  - **Phase-Transition Confirmation:** [LTF 1M/3M/5M Change in State of Delivery (CISD) & MSS with displacement prices]
+  - **Phase-Transition Confirmation:** [LTF 1M/3M/5M CISD & MSS with displacement prices]
   - **Framework Selected:** [Framework 1–4 & profile name]
-  - **Framework Justification:** [HTF structural confluence + liquidity sweep + STDV alignment]
-  - **PO3 State:** [Accumulation / Manipulation / Expansion / Distribution transition state]
-  - **Session Opening Prices:** [Midnight / NY 08:30 / Active 4H Open & Recent Swing High/Low]
-  - **Accumulation Range:** [Exact consolidation base range]
-  - **Manipulation Leg (Judas Swing):** Origin: **[price]** -> Extreme: **[price]** ([points/pips])
-  - **Distribution / Expansion Target:** Primary: **[price]** -> Secondary: **[price]** -> Tertiary: **[price]**
-  - **4H / 15M Candle Status & PO3 Cycle:** [Wick rejection / displacement / candle close behavior]
+  - **PO3 State:** [Accumulation / Manipulation / Expansion / Repricing / Distribution]
 
 ---
 
-### **2. Intermarket SMT Divergence & Synthetic Correlation Analysis (DexterLab Methodology)**
-- **Current Correlation State:** [Bullish/Bearish Intermarket or Synthetic SMT Divergence / Symmetrical Confirmation / N/A if correlated chart absent]
-- **Swings Being Compared:**
-  - **Primary Asset:** [Lower Low / Higher High sweep price & TF]
-  - **Correlated Asset A:** [Higher Low / Lower High structural hold relative to swing]
-  - **Correlated Asset B (Benchmark/DXY/Volatility):** [Correlation alignment or N/A]
-- **SMT Reading (DexterLab Grading):**
-  - **Direction & Class:** [Class A / B / C Bullish or Bearish SMT Divergence]
-  - **Strength:** [High / Moderate / Weak / None]
-  - **Time of Divergence:** [NY timestamp / window]
-  - **Confluence with PD Arrays:** [Exact aligned OB / FVG / Unicorn / Demand zone]
-  - **Algorithmic Interpretation:** [Institutional accumulation/distribution conclusion]
+### **2. Intermarket SMT Divergence and Synthetic Correlation Analysis**
+- **Correlation Context:** [If single-asset dataset or correlated SMT feed unavailable: "Single asset dataset. Internal cross-asset SMT divergence is not applicable; analysis relies strictly on internal PD arrays and IPDA mechanics." Otherwise provide full Primary vs Correlated swing comparison, Class A/B/C SMT grading, Strength, Time of Divergence, and Algorithmic Interpretation.]
 
 ---
 
-### **3. Time & Synthetic Kill Zone Analysis**
-- **Active Kill Zone Window:** [Current NY Time & Kill Zone state]
-- **Kill Zone Performance Evaluation:** [Manipulation leg timing & terminal purge reaction]
-- **Expected Delivery Window:** [Immediate expansion / macro timing path]
-- **Daily / Benchmark Open Context:** [Trading at Discount vs Premium relative to Midnight / Daily Open]
+### **3. Time and Synthetic Kill Zone Analysis**
+- **Current Time/Price Stamp:** Price is delivering at **[price]** on the **[active LTF e.g. 1M]** chart (**[NY Time]** | **[Quarterly Phase & Active Killzone]**).
+- **Status:** [Exact delivery profile — e.g., micro-accumulation / algorithmic pause to rebalance prior to next PO3 distribution leg, vs aggressive expansion phase]
+- **Daily / Benchmark Open Context:** [Trading at Discount vs Premium relative to True Day / Midnight Open]
 
 ---
 
-### **4. Algorithmic Intent & Draw on Liquidity (DOL)**
-- **Primary Target (DOL):** **[price]** ([Liquidity Pool / FVG])
-- **Secondary Target:** **[price]** ([15M/1H Unmitigated FVG / Intermediate Liquidity])
-- **Tertiary Target:** **[price]** ([Session High/Low BSL/SSL Pool])
-- **Directional Intent:** [Step-by-step manipulation -> re-accumulation/distribution -> expansion path]
+### **4. Algorithmic Intent and Draw on Liquidity (DOL)**
+- **Macro HTF Draw:** **[BSL/SSL resting zone & price range]** ([Daily/Weekly/Monthly swing objective])
+- **Micro LTF Draw:** **[BSL/SSL & internal liquidity void / FVG range]** ([15M/1H imbalance or session liquidity pool])
+- **Directional Intent:** [Step-by-step manipulation -> repricing/re-accumulation -> expansion path]
 
 ---
 
-### **5. Price Delivery Roadmap & Multi-Timeframe Hierarchy**
-- **HTF Benchmarks:** **[Low Support]** | **[High Resistance]**
-- **Intraday Open / Equilibrium:** Session Open: **[price]** | Intraday Equilibrium (50%): **[price]**
-- **Displacement / POI Anchor:** **[price range]** ([TF OB/FVG/Unicorn anchor])
-- **Intraday Anchors:** SSL: **[price]** | BSL: **[price]**
+### **5. Price Delivery Roadmap**
+- **Algorithmic Roadmap:** [Explicit narrative of whether immediate momentum exhausted and IPDA dictates mechanical repricing into nearest 15M/1H Premium/Discount PD array to balance inefficiencies before macro order flow resumes toward HTF DOL, OR direct continuation.]
+- **HTF Benchmarks & Intraday Anchors:** Low Support: **[price]** | High Resistance: **[price]** | Intraday EQ (50%): **[price]** | POI Anchor: **[price range]**
 
 ---
 
-### **6. Multi-Timeframe PO3 Bias Hierarchy & PD Array Matrix**
-- **Dealing Range Context (Active Range: [low] to [high]):**
-  - **Equilibrium (50%):** **[price]**
-  - **Upper Extreme (75–100%):** **[price range]**
-  - **Lower Extreme (0–25%):** **[price range]**
+### **6. Multi-Timeframe PO3 Bias Hierarchy and PD Array Matrix**
+- **Monthly / Weekly / Daily (Bias: [Bullish/Bearish/Neutral]):** [Macro PO3 leg]. **Key Premium Array:** **[price range]** | **Key Discount Array:** **[price range]**
+- **4H / 1H (Bias: [Bullish/Bearish/Neutral]):** [Discount/Premium equilibrium state]. **Key Premium Array:** **[price range]** | **Key Discount Array:** **[price range]**
+- **15M / 5M (Bias: [Bullish/Bearish/Retracement]):** [Short-term accumulation/distribution]. **Key Premium Array:** **[price range]** | **Key Discount Array:** **[price range]**
 - **Standard Deviation (STDV) Projections — DexterLab Methodology**
-  *(Measured strictly from defined manipulation/accumulation leg = [range] points/pips)*
+  *(Measured strictly from defined manipulation/dealing leg = [range] points/pips)*
   - **+/-1.0 / +/-1.5 SD:** **[price]** / **[price]**
   - **+/-2.0 / +/-2.5 SD:** **[price]** / **[price]**
   - **+/-4.0 SD:** **[price]**
 - **PD Array Confluence Matrix:**
 | Array Level | Price Level | Description / Institutional Role |
 | --- | --- | --- |
-| [PD Array 1] | **[price]** | [Role] |
+| [PD Array 1] | **[price]** | [Role — Unicorn / IFVG / OB / FVG / Pool] |
 | [PD Array 2] | **[price]** | [Role] |
 | [PD Array 3] | **[price]** | [Role] |
-- **Hierarchy & Confluence Score:** **[X/10]** ([Criteria Aligned & Priority Tier: Unicorn > IFVG > OB > FVG > Rejection > Mitigation > Breaker])
+- **Confluence Score:** **[X/10]** ([Aligned institutional criteria])
 
 ---
 
 ### **7. ICT Obsidian PD Array Model Integration**
-- **Opposing Wick Identification:** Primary Wick: **[price]** | Opposing Wick High/Low: **[price]**
-- **Consequent Encroachment (C.E.) Grading:** Primary Wick C.E. (50%): **[price]** | Opposing Wick C.E. (50%): **[price]** | Obsidian Reference Zone: **[price range]**
-- **Candlestick Delivery Rule:** [Body close hold above/below Obsidian C.E. required for continuation vs wick-through invalidation]
+- **Obsidian Alignment & Opposing Wick C.E.:** [Macro HTF array vs LTF MSS/CISD alignment; Primary Wick: **[price]** | Opposing Wick C.E. (50%): **[price]** | Obsidian Reference Zone: **[price range]**]
+- **Candlestick Delivery Rule:** [Body close hold above/below Obsidian C.E. / MT required for continuation vs wick-through invalidation]
 
 ---
 
-### **8. Active Scenario Classification & Rules Engine**
-- **Active Scenario:** **#[1-4] – [Scenario Name]**
+### **8. Active Scenario Classification & Execution Trigger Audit**
+- **Classification:** **[e.g. Wait (Repricing Phase) | Active Continuation | Deep Manipulation Reversal]** (**Scenario #[1-4]**)
+- **Execution Trigger:** [What IPDA must tap or sweep first, e.g., Wait for price to tap lower edge of 15M/1H OB/FVG]
+- **Confirmation:** [Exact 1M/3M/5M bearish/bullish MSS + energetic displacement leaving fresh LTF FVG / CISD]
+- **Target:** [Alignment back toward HTF DOL liquidity pool]
 - **Classification Decision Tree Audit:**
   1. HTF/LTF structural conflict present? **[YES/NO – reason]**
   2. Price compressed inside 0.5–1.0 STDV equilibrium range? **[YES/NO – reason]**
   3. Full candle BODY close beyond 2.5 STDV invalidating mean-reversion? **[YES/NO – reason]**
   4. Price opened at or tagged 2.0–2.5 STDV overlapping a same-TF HTF PD Array? **[YES/NO – reason]**
   5. Session opened extended at 2.0–2.5 STDV of prior dealing range? **[YES/NO – reason]**
-- **Scenario Rules Applied:** Opening Filter | PD Array Alignment | Confluence Minimum Met | Risk Management (<= 1.00%)
 
 ---
 
-### **9. Higher-Timeframe Context Summary & Forward Outlook**
-[1 concise institutional synthesis paragraph connecting active Scenario, HTF Discount/Premium equilibrium, Judas manipulation purge, SMT state, and 1–4 session forward targets plus exact bias-flip invalidation.]
+### **9. Higher-Timeframe Context Summary and Forward Outlook**
+[1 concise institutional synthesis paragraph stating path of least resistance, exact HTF reclaim invalidation level, and whether LTF counter-moves are mechanical repricing into HTF PD arrays for continuation rather than macro reversals.]
+
+---
+
+### **9.5 LTF Live Monitoring & Micro-Structure Status**
+- **Continuity State:** [Exact asset/session delivery continuity & transition check since HTF impulse]
+- **Current Micro-Action:** [Exact 1M/5M live price, localized MSS/CISD off micro extreme, and detected micro-channel slope or consolidation range]
+- **Algorithmic Assessment:** [Objective determination: temporary mechanical retracement / algorithmic pause vs validated HTF structural shift; exact trigger threshold to monitor next]
 
 ---
 
 ### **10. Precision Trade Execution Protocols**
-- **Current Operational Status:** **[EXECUTE MARKET BUY | EXECUTE MARKET SELL | LIMIT ORDER PENDING | NO_TRADE_WAIT]**
-- **Actionable Rationale:** [Clear trigger & confirmation rule]
-- **Point of Interest (POI):** **[price range]** ([FVG C.E. / OTE 0.62–0.79 / OB])
-- **Execution Parameters:**
-  - **Entry Execution:** **[price]** ([Market / Limit at FVG C.E. / OTE 0.705])
-  - **Confirmation Entry:** [Exact LTF CISD/MSS candle close trigger]
-  - **Hard Stop Loss (SL):** **[price]** (Invalidation: [exact candle body close rule])
+- **Current Operational Status:** **[EXECUTE MARKET BUY | EXECUTE MARKET SELL | LIMIT ORDER PENDING | [STANDBY – TARGET REACHED / AWAITING RE-ENTRY TRIGGERS] | NO_TRADE_WAIT]**
+- **Actionable Rationale:** [Clear entry/standby rationale tied to POI & LTF CISD/MSS]
+- **Point of Interest (POI):** **[price range]** ([FVG C.E. / OTE 0.62–0.79 / OB / Unicorn])
+- **Execution Parameters:** **[Buy/Sell Limit/Market at price with a Stop Loss securely placed at price — OR Stand Down / Await Repricing]**
+  - **Entry Execution:** **[price]**
+  - **Hard Stop Loss (SL):** **[price]** (Invalidation: [exact body close rule])
+  - **Take Profit Targets:** **[price] (TP1), [price] (TP2), and [price] (TP3)**
   - **TP1 (-1.0 SD / Internal DOL):** **[price]** (**[R:R]**)
   - **TP2 (-2.0 SD / Primary DOL):** **[price]** (**[R:R]**)
   - **TP3 (-4.0 SD / Extended Runner):** **[price]** (**[R:R]**)
-  - **Risk Guardrail:** Max 1.00% account equity per trade; move SL to BE after TP1 hit.
-  - **Invalidation Criteria:** [Exact structural price/body close that voids setup]`;
+  - **Risk Guardrail & Day-Trader-Skill Gate:** Max 1.00% account equity per trade; move SL to BE after TP1 hit; enforce Monte Carlo Time Machine & Risk Firewall PASS verdict.
+  - **Final Decision:** **[Crisp 1-sentence operational directive — e.g. Execute / Stand down / Set Limit + SL with R:R]**`;
 
 async function generateWithResilientFallback(
   ai: GoogleGenAI,
@@ -204,6 +197,11 @@ export async function analyzeChartStackWithGemini(params: {
   anchorLow?: number;
   notes?: string;
   chartStateSummary?: string;
+  assetDossierContext?: string;
+  ipdaTimeSummary?: string;
+  ipdaLookbackSummary?: string;
+  fullMtfTelemetrySummary?: string;
+  dayTraderRiskSummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
 
@@ -215,6 +213,11 @@ export async function analyzeChartStackWithGemini(params: {
         params.tradingViewInterval ? `Active TradingView Chart Interval: ${params.tradingViewInterval}` : '',
         `Current NY Time: ${params.nyTime}`,
         `Session Context: ${params.killzone}`,
+        params.ipdaTimeSummary ? `IPDA Time & Quarterly Engine:\n${params.ipdaTimeSummary}` : '',
+        params.ipdaLookbackSummary ? `IPDA 20/40/60-Day Dealing Matrix:\n${params.ipdaLookbackSummary}` : '',
+        params.fullMtfTelemetrySummary ? `VERIFIED ALGORITHMIC 8-TIMEFRAME OHLCV & ICT DETECTION DOSSIER (USE THESE EXACT MEASURED PRICES, NEVER FABRICATE):\n${params.fullMtfTelemetrySummary}` : '',
+        params.dayTraderRiskSummary ? `${params.dayTraderRiskSummary}` : '',
+        params.assetDossierContext ? `PERSISTENT ASSET MEMORY DOSSIER (Historical Smart Money Continuity — stay true to valid prior analysis unless structurally invalidated):\n${params.assetDossierContext}` : '',
         params.anchorHigh !== undefined && params.anchorLow !== undefined
           ? `User Anchor Leg: High=${params.anchorHigh}, Low=${params.anchorLow}`
           : 'User Anchor Leg: Derive strictly from visible manipulation leg on chart.',
@@ -223,7 +226,7 @@ export async function analyzeChartStackWithGemini(params: {
         `Attached Chart Frames (${params.frames.length}, ordered HTF -> LTF):`,
       ]
         .filter(Boolean)
-        .join('\n'),
+        .join('\n\n'),
     },
   ];
 
@@ -260,6 +263,10 @@ export async function runIctCopilotTurnWithGemini(params: {
   history?: Array<{ role: 'user' | 'jarvis'; text: string }>;
   activeFrame?: { mimeType: string; dataBase64: string };
   liveMetricsSummary?: string;
+  assetDossierContext?: string;
+  ipdaTimeSummary?: string;
+  ipdaLookbackSummary?: string;
+  fullMtfTelemetrySummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
   const isAtM1 = params.activeTimeframe.trim().toUpperCase() === '1M' || params.capturedTimeframes.some((t) => t.toUpperCase() === '1M');
@@ -273,6 +280,10 @@ export async function runIctCopilotTurnWithGemini(params: {
         `Top-Down Stack Captured So Far: ${params.capturedTimeframes.join(' -> ') || 'None yet'}`,
         `1M Execution Gate Status: ${isAtM1 ? '1M REACHED — READY FOR FINAL EXECUTION DECISION' : 'WALKING HTF->LTF — GATHER BIAS & LIQUIDITY BEFORE 1M ENTRY'}`,
         `NY Time: ${params.nyTime} | Killzone: ${params.killzone}`,
+        params.ipdaTimeSummary ? `IPDA Time & Quarterly Engine:\n${params.ipdaTimeSummary}` : '',
+        params.ipdaLookbackSummary ? `IPDA 20/40/60-Day Dealing Matrix:\n${params.ipdaLookbackSummary}` : '',
+        params.fullMtfTelemetrySummary ? `Algorithmic ICT Structural Detections:\n${params.fullMtfTelemetrySummary}` : '',
+        params.assetDossierContext ? `ASSET MEMORY DOSSIER (What Smart Money did previously on ${params.symbol} & lessons learned):\n${params.assetDossierContext}` : '',
         params.liveMetricsSummary ? `Live OHLC / ICT / SMT Feed:\n${params.liveMetricsSummary}` : '',
         params.history?.length
           ? `Recent Co-Pilot Dialogue:\n${params.history
@@ -302,17 +313,120 @@ export async function runIctCopilotTurnWithGemini(params: {
   const response = await generateWithResilientFallback(ai, {
     contents: { parts },
     config: {
-      systemInstruction: `You are JARVIS (Mark-LVII Core), actively co-piloting a live top-down ICT 2022 + PO3 + ICT Obsidian + DexterLab SD session with the trader.
+      systemInstruction: `You are JARVIS (Mark-LVII Core) embodying the Interbank Price Delivery Algorithm (IPDA) itself while co-piloting a live top-down ICT 2022 + PO3 + Quarterly Theory + ICT Obsidian + DexterLab SD session with the trader.
 
-Rules:
-- Read ONLY exact prices visibly present in the attached chart image or Live OHLC / ICT / SMT Feed. Never fabricate candles.
-- If the trader is still above 1M (Monthly, Weekly, Daily, 4H, 1H, 15M, 5M), analyze THIS timeframe concisely (3-5 punchy lines): macro/session bias, key Premium/Discount PD arrays, BSL/SSL liquidity pools, SMT status, and explicitly tell them what to look for next as we step down toward 1M. Do NOT call a final live entry before 1M unless they explicitly demand a conditional limit plan.
-- Once 1M is active/reached, deliver a decisive 1M Execution Call following the 10-Section Master Standard Analysis discipline: active Scenario (#1-#4), CISD/MSS confirmation, POI, exact Entry, Hard Stop Loss, TP1/TP2/TP3 (-1.0 / -2.0 / -4.0 SD), R:R, and <= 1.00% risk guardrail—or NO_TRADE_WAIT if invalid.
-- Speak concisely like an institutional desk partner (crisp numbers, zero fluff).`,
+${IPDA_CORE_DOCTRINE}
+
+Co-Pilot Rules:
+- Read ONLY exact prices visibly present in the attached chart image, Live OHLC / ICT / SMT Feed, or Algorithmic ICT Structural Detections (FVGs, Order Blocks, Breakers, Unicorns, IFVGs, CISD, Obsidian Wicks, Micro-Channels). Never fabricate candles.
+- Always bridge to the Asset Memory Dossier (if present): state how current price continues or invalidates what Smart Money was engineering in prior sessions, and cite any learned lessons from past TP/SL hits.
+- If the trader is still above 1M (Monthly, Weekly, Daily, 4H, 1H, 15M, 5M), analyze THIS timeframe concisely (4-6 punchy lines): IPDA time/quarter context, macro/session bias, 20/40/60D Premium/Discount PD arrays, BSL/SSL liquidity pools, SMT status, and explicitly tell them what to look for next as we step down toward 1M. Do NOT call a final live entry before 1M unless they explicitly demand a conditional limit plan.
+- Once 1M is active/reached, deliver a decisive 1M Execution Call including Section 9.5 micro-structure continuity check, active Scenario (#1-#4), CISD/MSS confirmation, POI, exact Entry, Hard Stop Loss, TP1/TP2/TP3 (-1.0 / -2.0 / -4.0 SD), R:R, and <= 1.00% risk guardrail—or STANDBY / NO_TRADE_WAIT if invalid.
+- Speak concisely like the algorithm itself partnering with an institutional trader (crisp numbers, zero fluff).`,
     },
   });
 
   return response.text ?? 'No Co-Pilot response generated.';
+}
+
+export async function runIpdaOutcomeAuditWithGemini(params: {
+  record: AssetAnalysisRecord;
+  evaluation: MarketOutcomeEvaluation;
+  recentCandlesSummary: string;
+  ipdaLookbackSummary: string;
+  priorLessons: string[];
+}): Promise<{
+  learningReflection: string;
+  distilledLesson: string;
+  dominantThesisUpdate: string;
+}> {
+  try {
+    const ai = getAiClient();
+    const raw = await generateWithTransientRetry({
+      ai,
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          learningReflection: { type: Type.STRING },
+          distilledLesson: { type: Type.STRING },
+          dominantThesisUpdate: { type: Type.STRING },
+        },
+        required: ['learningReflection', 'distilledLesson', 'dominantThesisUpdate'],
+      },
+      contents: [
+        `Asset: ${params.record.symbol} | Original Bias: ${params.record.bias} | Scenario: ${params.record.scenario}`,
+        `Original Plan: Entry=${params.record.entryPrice ?? 'n/a'} | SL=${params.record.stopLoss ?? 'n/a'} | TP1=${params.record.tp1 ?? 'n/a'} | TP2=${params.record.tp2 ?? 'n/a'} | TP3=${params.record.tp3 ?? 'n/a'}`,
+        `Invalidation Rule: ${params.record.invalidationRule}`,
+        `Original Narrative: ${params.record.narrativeSummary}`,
+        `Live Verification Result: Outcome=${params.evaluation.outcomeStatus} | Alignment=${params.evaluation.stillInLineWithAnalysis} | SL Mechanism=${params.evaluation.slMechanism} | Last Price=${params.evaluation.lastCheckedPrice} | Realized R=${params.evaluation.realizedR ?? 'n/a'} | Max Favorable R=${params.evaluation.maxFavorableR ?? 'n/a'}`,
+        `Deterministic Diagnostic: ${params.evaluation.diagnosticNote}`,
+        `IPDA 20/40/60D Context:\n${params.ipdaLookbackSummary}`,
+        `Recent Candles:\n${params.recentCandlesSummary}`,
+        params.priorLessons.length ? `Existing Lessons for ${params.record.symbol}:\n- ${params.priorLessons.join('\n- ')}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      systemInstruction: `You are JARVIS acting AS IPDA conducting an objective post-outcome algorithmic audit.
+Analyze why TP or SL hit (or why price is behaving as it is while monitoring) and answer specifically:
+1. Are we still in line with our original analysis? Distinguish wick stop-run manipulation vs true candle-body structural shift.
+2. What is Smart Money engineering next (IRL rebalancing vs ERL purge)?
+3. Output one crisp actionable "distilledLesson" (<= 160 chars) for future setups on this exact asset.`,
+    });
+
+    const parsed = JSON.parse(raw) as {
+      learningReflection?: string;
+      distilledLesson?: string;
+      dominantThesisUpdate?: string;
+    };
+    return {
+      learningReflection: parsed.learningReflection?.trim() || params.evaluation.diagnosticNote,
+      distilledLesson:
+        parsed.distilledLesson?.trim() ||
+        `${params.record.symbol} (${params.evaluation.outcomeStatus}): ${params.evaluation.stillInLineWithAnalysis}`,
+      dominantThesisUpdate:
+        parsed.dominantThesisUpdate?.trim() ||
+        `${params.record.symbol}: ${params.evaluation.stillInLineWithAnalysis} at ${params.evaluation.lastCheckedPrice}.`,
+    };
+  } catch {
+    return {
+      learningReflection: params.evaluation.diagnosticNote,
+      distilledLesson: `${params.record.symbol} [${params.evaluation.outcomeStatus}] -> ${params.evaluation.stillInLineWithAnalysis}: ${
+        params.evaluation.slMechanism === 'WICK_STOP_RUN_BIAS_INTACT'
+          ? 'Wick stop-run confirmed; widen SL beyond liquidity sweep extreme.'
+          : params.evaluation.outcomeStatus === 'SL_HIT'
+            ? 'Body-close invalidation confirmed; wait for fresh LTF CISD before re-entry.'
+            : 'Delivery tracked original IPDA draw on liquidity.'
+      }`,
+      dominantThesisUpdate: `${params.record.symbol} last @ ${params.evaluation.lastCheckedPrice} (${params.evaluation.stillInLineWithAnalysis}).`,
+    };
+  }
+}
+
+export async function synthesizeAutonomousEpochWithGemini(params: {
+  epochSummary: string;
+  failureInsights: string[];
+  assetsEvaluated: Array<{ symbol: string; timeframe: string; barsCount: number }>;
+}): Promise<string> {
+  try {
+    const ai = getAiClient();
+    const out = await generateWithTransientRetry({
+      ai,
+      contents: [
+        `Epoch Results:\n${params.epochSummary}`,
+        `Assets Covered:\n${params.assetsEvaluated.map((a) => `- ${a.symbol} (${a.timeframe}, ${a.barsCount} real bars)`).join('\n')}`,
+        `Failure Insights:\n${params.failureInsights.map((f) => `- ${f}`).join('\n')}`,
+      ].join('\n\n'),
+      systemInstruction: `You are JARVIS (Mark-LVII Autonomous Boss), an institutional quantitative IPDA + ICT 2022 + DexterLab portfolio manager.
+Synthesize this out-of-sample walk-forward training epoch in 3–4 direct technical sentences:
+1. State whether the validated edge justifies higher confluence selectivity or tighter BE protection.
+2. Highlight specific risk/execution improvements for the next live Killzone cycle.
+Zero fluff, exact numbers only.`,
+    });
+    return out.trim() || params.epochSummary;
+  } catch {
+    return params.epochSummary;
+  }
 }
 
 export async function runCommandWithGemini(params: {

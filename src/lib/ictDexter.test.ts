@@ -2,10 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   aggregateCandles,
+  analyzeFullTimeframeStructure,
   analyzeIct2022Setup,
   buildTradingViewEmbedUrl,
   calculateDexterLabProjections,
+  type Candle,
   computeMarketSnapshotMetrics,
+  detectBreakersAndUnicorns,
+  detectCisd,
+  detectFvgs,
+  detectIfvgs,
+  detectLiquidityPools,
+  detectMicroChannelState,
+  detectObsidianWicks,
+  detectOrderBlocks,
+  detectSwings,
   getCorrelatedSmtSymbol,
   getNextTopDownTimeframe,
   isTopDownExecutionReady,
@@ -16,7 +27,7 @@ import {
   SAMPLE_EURUSD_BULLISH_CANDLES,
   SAMPLE_NQ_BEARISH_CANDLES,
   TOP_DOWN_SEQUENCE,
-} from './ictDexter';
+} from './ictDexter.ts';
 
 test('DexterLab bearish SD projections compute exact levels', () => {
   const sd = calculateDexterLabProjections(21450, 21380, 'BEARISH', 2);
@@ -129,4 +140,65 @@ test('Data feed mappers, 4H aggregation, and snapshot metrics calculate cleanly'
   assert.equal(metrics.rangeLow, 21380.0);
   assert.equal(metrics.equilibrium50, 21418.25);
 });
+
+test('Deterministic ICT detectors identify CISD, OBs, IFVGs, Breakers/Unicorns, Obsidian Wicks, Liquidity Pools, and Micro-Channel', () => {
+  // Synthetic series containing:
+  // 1) Bearish FVG that gets inverted upward (Bullish IFVG) + Bullish OB + Bearish mitigated OB (Unicorn/Breaker)
+  // 2) Equal lows cluster + Obsidian long rejection wick + CISD + Bullish micro-channel
+  const synthetic: Candle[] = [
+    { timestamp: '09:00', open: 105, high: 106, low: 100, close: 101 },
+    { timestamp: '09:05', open: 101, high: 102, low: 95, close: 96 }, // Bearish impulse candle
+    { timestamp: '09:10', open: 96, high: 98, low: 92, close: 93 }, // Creates Bearish FVG [98..100]
+    { timestamp: '09:15', open: 93, high: 95, low: 91, close: 94.5 }, // Down/consolidation
+    { timestamp: '09:20', open: 94.5, high: 95.5, low: 91.02, close: 92 }, // EQL swing around 91.0 & Bearish OB candidate
+    { timestamp: '09:25', open: 92, high: 96, low: 89.5, close: 95.5 }, // Long lower Obsidian wick (89.5 to 92) + up close
+    { timestamp: '09:30', open: 95.5, high: 102, low: 95, close: 101.5 }, // Displaces above Bearish FVG [98..100] -> Bullish IFVG & CISD!
+    { timestamp: '09:35', open: 101.5, high: 104, low: 100.5, close: 103.5 },
+    { timestamp: '09:40', open: 103.5, high: 106.5, low: 102.5, close: 106 },
+    { timestamp: '09:45', open: 106, high: 108.5, low: 105, close: 108 },
+    { timestamp: '09:50', open: 108, high: 110.5, low: 107, close: 110 },
+  ];
+
+  const cisd = detectCisd(synthetic, 2);
+  assert.equal(cisd.confirmed, true);
+  assert.equal(cisd.direction, 'BULLISH');
+  assert.ok(cisd.referenceOpenLevel !== null);
+
+  const obs = detectOrderBlocks(synthetic, 2);
+  assert.ok(obs.length >= 1);
+  assert.ok(obs.some((ob) => ob.meanThreshold50 !== undefined));
+
+  const ifvgs = detectIfvgs(synthetic, 2);
+  assert.ok(ifvgs.some((z) => z.direction === 'BULLISH' && z.low === 98 && z.high === 100));
+
+  const bullFvgs = detectFvgs(synthetic, 1, 'BULLISH');
+  const bearFvgs = detectFvgs(synthetic, 1, 'BEARISH');
+  const breakers = detectBreakersAndUnicorns(synthetic, obs, bullFvgs, bearFvgs, 2);
+  assert.ok(Array.isArray(breakers));
+
+  const swings = detectSwings(synthetic, 1);
+  const wicks = detectObsidianWicks(synthetic, swings, 2);
+  assert.ok(wicks.some((w) => w.direction === 'BULLISH_REJECTION' && w.wickRatioPct >= 36));
+
+  const eqCandles: Candle[] = [
+    { timestamp: '10:00', open: 102, high: 103, low: 101, close: 101.5 },
+    { timestamp: '10:05', open: 101.5, high: 102, low: 100.0, close: 101 },
+    { timestamp: '10:10', open: 101, high: 102.5, low: 100.8, close: 102 },
+    { timestamp: '10:15', open: 102, high: 102.2, low: 100.02, close: 101.8 },
+    { timestamp: '10:20', open: 101.8, high: 103.5, low: 101.2, close: 103 },
+  ];
+  const pools = detectLiquidityPools(eqCandles, detectSwings(eqCandles, 1), 2);
+  assert.ok(pools.some((p) => p.kind === 'EQL' && p.touches >= 2));
+
+  const micro = detectMicroChannelState(synthetic, 2);
+  assert.equal(micro.direction, 'BULLISH_CHANNEL');
+  assert.ok(micro.slopePct > 0);
+
+  const dossier = analyzeFullTimeframeStructure(SAMPLE_NQ_BEARISH_CANDLES, '5M', 2);
+  assert.ok(dossier !== null);
+  assert.equal(dossier.timeframe, '5M');
+  assert.ok(dossier.summaryLine.includes('5M: OHLC('));
+  assert.ok(dossier.summaryLine.includes('Micro='));
+});
+
 

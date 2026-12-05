@@ -2,6 +2,7 @@ export type Bias = 'BULLISH' | 'BEARISH' | 'NO_TRADE_WAIT';
 
 export interface Candle {
   timestamp: string;
+  epochMs?: number;
   open: number;
   high: number;
   low: number;
@@ -536,10 +537,12 @@ export interface TvSymbolPreset {
   symbol: string;
   label: string;
   correlatedSmt: string;
-  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO';
+  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO' | 'DERIV_SYNTHETIC';
 }
 
 export const TV_SYMBOL_PRESETS: TvSymbolPreset[] = [
+  { symbol: 'DERIV:VOLATILITY_75_INDEX', label: 'V75 (Deriv)', correlatedSmt: 'DERIV:VOLATILITY_100_INDEX', assetClass: 'DERIV_SYNTHETIC' },
+  { symbol: 'DERIV:VOLATILITY_75_1S_INDEX', label: 'V75 (1s)', correlatedSmt: 'DERIV:VOLATILITY_100_1S_INDEX', assetClass: 'DERIV_SYNTHETIC' },
   { symbol: 'CAPITALCOM:US100', label: 'US100 / NQ', correlatedSmt: 'CAPITALCOM:US500', assetClass: 'INDEX_FUTURES' },
   { symbol: 'CAPITALCOM:US500', label: 'US500 / ES', correlatedSmt: 'CAPITALCOM:US100', assetClass: 'INDEX_FUTURES' },
   { symbol: 'FX:EURUSD', label: 'EURUSD', correlatedSmt: 'CAPITALCOM:DXY', assetClass: 'FX' },
@@ -549,9 +552,53 @@ export const TV_SYMBOL_PRESETS: TvSymbolPreset[] = [
   { symbol: 'CAPITALCOM:DXY', label: 'DXY', correlatedSmt: 'FX:EURUSD', assetClass: 'FX' },
 ];
 
+export function isDerivSyntheticSymbol(tvSymbol: string): boolean {
+  return normalizeTradingViewSymbol(tvSymbol).startsWith('DERIV:');
+}
+
 export function normalizeTradingViewSymbol(raw: string): string {
   const cleaned = raw.trim().toUpperCase().replace(/\s+/g, '');
   if (!cleaned) return 'CAPITALCOM:US100';
+  if (
+    cleaned === 'V75' ||
+    cleaned === 'R_75' ||
+    cleaned === 'R75' ||
+    cleaned === 'VOL75' ||
+    cleaned === 'VOLATILITY75' ||
+    cleaned === 'VOLATILITY_75' ||
+    cleaned === 'VOLATILITY75INDEX' ||
+    cleaned === 'DERIV:V75' ||
+    cleaned === 'DERIV:R_75' ||
+    cleaned === 'DERIV:VOLATILITY_75_INDEX'
+  ) {
+    return 'DERIV:VOLATILITY_75_INDEX';
+  }
+  if (
+    cleaned === 'V75(1S)' ||
+    cleaned === 'V75_1S' ||
+    cleaned === 'V751S' ||
+    cleaned === '1HZ75V' ||
+    cleaned === 'VOLATILITY75(1S)' ||
+    cleaned === 'VOLATILITY_75_1S_INDEX' ||
+    cleaned === 'DERIV:VOLATILITY_75_1S_INDEX'
+  ) {
+    return 'DERIV:VOLATILITY_75_1S_INDEX';
+  }
+  if (cleaned === 'V100' || cleaned === 'R_100' || cleaned === 'VOLATILITY100' || cleaned === 'DERIV:VOLATILITY_100_INDEX') {
+    return 'DERIV:VOLATILITY_100_INDEX';
+  }
+  if (cleaned === 'V100(1S)' || cleaned === '1HZ100V' || cleaned === 'DERIV:VOLATILITY_100_1S_INDEX') {
+    return 'DERIV:VOLATILITY_100_1S_INDEX';
+  }
+  if (cleaned === 'V50' || cleaned === 'R_50' || cleaned === 'VOLATILITY50' || cleaned === 'DERIV:VOLATILITY_50_INDEX') {
+    return 'DERIV:VOLATILITY_50_INDEX';
+  }
+  if (cleaned === 'V25' || cleaned === 'R_25' || cleaned === 'VOLATILITY25' || cleaned === 'DERIV:VOLATILITY_25_INDEX') {
+    return 'DERIV:VOLATILITY_25_INDEX';
+  }
+  if (cleaned === 'V10' || cleaned === 'R_10' || cleaned === 'VOLATILITY10' || cleaned === 'DERIV:VOLATILITY_10_INDEX') {
+    return 'DERIV:VOLATILITY_10_INDEX';
+  }
   if (cleaned === 'NQ1!' || cleaned === 'NQ' || cleaned === 'US100' || cleaned === 'NAS100') {
     return 'CAPITALCOM:US100';
   }
@@ -570,6 +617,12 @@ export function getCorrelatedSmtSymbol(primarySymbol: string): string {
   const normalized = normalizeTradingViewSymbol(primarySymbol);
   const preset = TV_SYMBOL_PRESETS.find((p) => p.symbol === normalized);
   if (preset) return preset.correlatedSmt;
+  if (normalized.startsWith('DERIV:')) {
+    if (normalized.includes('75_1S')) return 'DERIV:VOLATILITY_100_1S_INDEX';
+    if (normalized.includes('100_1S')) return 'DERIV:VOLATILITY_75_1S_INDEX';
+    if (normalized.includes('100_INDEX')) return 'DERIV:VOLATILITY_75_INDEX';
+    return 'DERIV:VOLATILITY_100_INDEX';
+  }
   if (normalized.includes('ETH')) return 'BINANCE:BTCUSDT';
   if (normalized.includes('BTC')) return 'BINANCE:ETHUSDT';
   if (normalized.startsWith('FX:')) return 'CAPITALCOM:DXY';
@@ -740,5 +793,568 @@ export function computeMarketSnapshotMetrics(candles: Candle[], precision = 2): 
     changePct,
   };
 }
+
+export interface OrderBlockZone {
+  index: number;
+  timestamp: string;
+  direction: 'BULLISH' | 'BEARISH';
+  high: number;
+  low: number;
+  meanThreshold50: number;
+  mitigated: boolean;
+}
+
+export interface BreakerOrUnicornZone {
+  kind: 'BREAKER' | 'UNICORN';
+  direction: 'BULLISH' | 'BEARISH';
+  timestamp: string;
+  high: number;
+  low: number;
+  midpoint: number;
+  fvgHigh?: number;
+  fvgLow?: number;
+}
+
+export interface InversionFvgZone {
+  index: number;
+  timestamp: string;
+  direction: 'BULLISH' | 'BEARISH';
+  high: number;
+  low: number;
+  ce50: number;
+  invertedAtTimestamp: string;
+}
+
+export interface ObsidianWickZone {
+  index: number;
+  timestamp: string;
+  direction: 'BULLISH_REJECTION' | 'BEARISH_REJECTION';
+  wickHigh: number;
+  wickLow: number;
+  bodyBoundary: number;
+  ce50: number;
+  wickRatioPct: number;
+}
+
+export interface CisdEvent {
+  confirmed: boolean;
+  direction: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  referenceOpenLevel: number | null;
+  breakClose: number | null;
+  timestamp: string | null;
+  index: number | null;
+}
+
+export interface LiquidityPoolCluster {
+  kind: 'EQH' | 'EQL';
+  level: number;
+  touches: number;
+  swept: boolean;
+  timestamps: string[];
+}
+
+export interface MicroChannelState {
+  direction: 'BULLISH_CHANNEL' | 'BEARISH_CHANNEL' | 'CONSOLIDATION';
+  slopePct: number;
+  higherHighsCount: number;
+  higherLowsCount: number;
+  lowerHighsCount: number;
+  lowerLowsCount: number;
+  localizedMssFromExtreme: 'BULLISH' | 'BEARISH' | 'NONE';
+  extremePrice: number;
+}
+
+export interface TimeframeIctDossier {
+  timeframe: string;
+  barCount: number;
+  precision: number;
+  currentCandle: Candle;
+  metrics: MarketSnapshotMetrics;
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  po3Phase: 'ACCUMULATION' | 'MANIPULATION' | 'EXPANSION_DISTRIBUTION' | 'RETRACEMENT_REPRICING';
+  sweep: LiquiditySweep | null;
+  cisd: CisdEvent;
+  mss: {
+    confirmed: boolean;
+    brokenLevel: number | null;
+    breakIndex: number | null;
+    timestamp: string | null;
+  };
+  bullishFvgs: FairValueGap[];
+  bearishFvgs: FairValueGap[];
+  ifvgs: InversionFvgZone[];
+  orderBlocks: OrderBlockZone[];
+  breakersAndUnicorns: BreakerOrUnicornZone[];
+  obsidianWicks: ObsidianWickZone[];
+  liquidityPools: LiquidityPoolCluster[];
+  microChannel: MicroChannelState;
+  summaryLine: string;
+}
+
+export function detectCisd(candles: Candle[], precision = 2): CisdEvent {
+  if (candles.length < 4) {
+    return { confirmed: false, direction: 'NEUTRAL', referenceOpenLevel: null, breakClose: null, timestamp: null, index: null };
+  }
+
+  for (let i = candles.length - 1; i >= 2; i--) {
+    const bar = candles[i];
+    // Bullish CISD: walk back across consecutive down-close candles immediately preceding bar
+    if (bar.close > bar.open) {
+      let j = i - 1;
+      let refOpen: number | null = null;
+      while (j >= 0 && candles[j].close < candles[j].open) {
+        refOpen = candles[j].open;
+        j--;
+      }
+      if (refOpen !== null && bar.close > refOpen) {
+        return {
+          confirmed: true,
+          direction: 'BULLISH',
+          referenceOpenLevel: roundVal(refOpen, precision),
+          breakClose: roundVal(bar.close, precision),
+          timestamp: bar.timestamp,
+          index: i,
+        };
+      }
+    }
+    // Bearish CISD: walk back across consecutive up-close candles immediately preceding bar
+    if (bar.close < bar.open) {
+      let j = i - 1;
+      let refOpen: number | null = null;
+      while (j >= 0 && candles[j].close > candles[j].open) {
+        refOpen = candles[j].open;
+        j--;
+      }
+      if (refOpen !== null && bar.close < refOpen) {
+        return {
+          confirmed: true,
+          direction: 'BEARISH',
+          referenceOpenLevel: roundVal(refOpen, precision),
+          breakClose: roundVal(bar.close, precision),
+          timestamp: bar.timestamp,
+          index: i,
+        };
+      }
+    }
+  }
+
+  return { confirmed: false, direction: 'NEUTRAL', referenceOpenLevel: null, breakClose: null, timestamp: null, index: null };
+}
+
+export function detectOrderBlocks(candles: Candle[], precision = 2): OrderBlockZone[] {
+  if (candles.length < 5) return [];
+  const zones: OrderBlockZone[] = [];
+  const ranges = candles.map((c) => Math.max(c.high - c.low, 1e-9));
+  const avgRange = median(ranges);
+
+  for (let i = 1; i < candles.length - 2; i++) {
+    const obBar = candles[i];
+    const next1 = candles[i + 1];
+    const next2 = candles[i + 2];
+
+    const obBearishBar = obBar.close < obBar.open;
+    const obBullishBar = obBar.close > obBar.open;
+
+    // Bullish OB: down-close candle before impulsive up-move breaking high & leaving imbalance/strong body
+    const bullImpulse =
+      next1.close > next1.open &&
+      (next1.close - next1.open >= avgRange * 0.9 || next2.close > obBar.high) &&
+      Math.max(next1.close, next2.close) > obBar.high;
+
+    if (obBearishBar && bullImpulse) {
+      const high = roundVal(obBar.open, precision);
+      const low = roundVal(obBar.low, precision);
+      const meanThreshold = roundVal((obBar.open + obBar.close) / 2, precision);
+      const mitigated = candles.slice(i + 3).some((c) => c.close < low);
+      zones.push({
+        index: i,
+        timestamp: obBar.timestamp,
+        direction: 'BULLISH',
+        high,
+        low,
+        meanThreshold50: meanThreshold,
+        mitigated,
+      });
+      continue;
+    }
+
+    // Bearish OB: up-close candle before impulsive down-move breaking low
+    const bearImpulse =
+      next1.close < next1.open &&
+      (next1.open - next1.close >= avgRange * 0.9 || next2.close < obBar.low) &&
+      Math.min(next1.close, next2.close) < obBar.low;
+
+    if (obBullishBar && bearImpulse) {
+      const high = roundVal(obBar.high, precision);
+      const low = roundVal(obBar.open, precision);
+      const meanThreshold = roundVal((obBar.open + obBar.close) / 2, precision);
+      const mitigated = candles.slice(i + 3).some((c) => c.close > high);
+      zones.push({
+        index: i,
+        timestamp: obBar.timestamp,
+        direction: 'BEARISH',
+        high,
+        low,
+        meanThreshold50: meanThreshold,
+        mitigated,
+      });
+    }
+  }
+
+  return zones.slice(-8);
+}
+
+export function detectIfvgs(candles: Candle[], precision = 2): InversionFvgZone[] {
+  const bullRaw = detectFvgs(candles, 1, 'BULLISH');
+  const bearRaw = detectFvgs(candles, 1, 'BEARISH');
+  const inverted: InversionFvgZone[] = [];
+
+  for (const fvg of bearRaw) {
+    const breakerBar = candles.slice(fvg.index + 2).find((c) => c.close > fvg.high);
+    if (breakerBar) {
+      inverted.push({
+        index: fvg.index,
+        timestamp: fvg.timestamp,
+        direction: 'BULLISH',
+        high: roundVal(fvg.high, precision),
+        low: roundVal(fvg.low, precision),
+        ce50: roundVal(fvg.consequentEncroachment, precision),
+        invertedAtTimestamp: breakerBar.timestamp,
+      });
+    }
+  }
+
+  for (const fvg of bullRaw) {
+    const breakerBar = candles.slice(fvg.index + 2).find((c) => c.close < fvg.low);
+    if (breakerBar) {
+      inverted.push({
+        index: fvg.index,
+        timestamp: fvg.timestamp,
+        direction: 'BEARISH',
+        high: roundVal(fvg.high, precision),
+        low: roundVal(fvg.low, precision),
+        ce50: roundVal(fvg.consequentEncroachment, precision),
+        invertedAtTimestamp: breakerBar.timestamp,
+      });
+    }
+  }
+
+  return inverted.slice(-6);
+}
+
+export function detectBreakersAndUnicorns(
+  candles: Candle[],
+  orderBlocks: OrderBlockZone[],
+  bullFvgs: FairValueGap[],
+  bearFvgs: FairValueGap[],
+  precision = 2,
+): BreakerOrUnicornZone[] {
+  const out: BreakerOrUnicornZone[] = [];
+
+  for (const ob of orderBlocks) {
+    if (!ob.mitigated) continue;
+    if (ob.direction === 'BULLISH') {
+      // Failed Bullish OB broken downward -> Bearish Breaker
+      const overlap = bearFvgs.find((f) => f.low <= ob.high && f.high >= ob.low);
+      out.push({
+        kind: overlap ? 'UNICORN' : 'BREAKER',
+        direction: 'BEARISH',
+        timestamp: ob.timestamp,
+        high: roundVal(ob.high, precision),
+        low: roundVal(ob.low, precision),
+        midpoint: roundVal((ob.high + ob.low) / 2, precision),
+        ...(overlap ? { fvgHigh: roundVal(overlap.high, precision), fvgLow: roundVal(overlap.low, precision) } : {}),
+      });
+    } else {
+      // Failed Bearish OB broken upward -> Bullish Breaker
+      const overlap = bullFvgs.find((f) => f.low <= ob.high && f.high >= ob.low);
+      out.push({
+        kind: overlap ? 'UNICORN' : 'BREAKER',
+        direction: 'BULLISH',
+        timestamp: ob.timestamp,
+        high: roundVal(ob.high, precision),
+        low: roundVal(ob.low, precision),
+        midpoint: roundVal((ob.high + ob.low) / 2, precision),
+        ...(overlap ? { fvgHigh: roundVal(overlap.high, precision), fvgLow: roundVal(overlap.low, precision) } : {}),
+      });
+    }
+  }
+
+  // Filter out stale breakers if recent bars invalidated them completely
+  const lastClose = candles[candles.length - 1]?.close;
+  if (lastClose === undefined) return out.slice(-4);
+  return out.slice(-6);
+}
+
+export function detectObsidianWicks(candles: Candle[], swings: SwingPoint[], precision = 2): ObsidianWickZone[] {
+  const zones: ObsidianWickZone[] = [];
+  const seen = new Set<number>();
+
+  const candidateIndices = new Set<number>(swings.map((s) => s.index));
+  for (let i = Math.max(0, candles.length - 10); i < candles.length; i++) {
+    candidateIndices.add(i);
+  }
+
+  for (const idx of candidateIndices) {
+    if (seen.has(idx) || idx < 0 || idx >= candles.length) continue;
+    seen.add(idx);
+    const bar = candles[idx];
+    const span = Math.max(bar.high - bar.low, 1e-9);
+    const bodyTop = Math.max(bar.open, bar.close);
+    const bodyBot = Math.min(bar.open, bar.close);
+    const upperWick = bar.high - bodyTop;
+    const lowerWick = bodyBot - bar.low;
+
+    if (upperWick / span >= 0.36) {
+      zones.push({
+        index: idx,
+        timestamp: bar.timestamp,
+        direction: 'BEARISH_REJECTION',
+        wickHigh: roundVal(bar.high, precision),
+        wickLow: roundVal(bodyTop, precision),
+        bodyBoundary: roundVal(bodyTop, precision),
+        ce50: roundVal((bar.high + bodyTop) / 2, precision),
+        wickRatioPct: roundVal((upperWick / span) * 100, 1),
+      });
+    }
+    if (lowerWick / span >= 0.36) {
+      zones.push({
+        index: idx,
+        timestamp: bar.timestamp,
+        direction: 'BULLISH_REJECTION',
+        wickHigh: roundVal(bodyBot, precision),
+        wickLow: roundVal(bar.low, precision),
+        bodyBoundary: roundVal(bodyBot, precision),
+        ce50: roundVal((bar.low + bodyBot) / 2, precision),
+        wickRatioPct: roundVal((lowerWick / span) * 100, 1),
+      });
+    }
+  }
+
+  return zones.sort((a, b) => a.index - b.index).slice(-6);
+}
+
+export function detectLiquidityPools(candles: Candle[], swings: SwingPoint[], precision = 2): LiquidityPoolCluster[] {
+  if (swings.length < 2 || candles.length === 0) return [];
+  const pools: LiquidityPoolCluster[] = [];
+  const latestHigh = Math.max(...candles.slice(-3).map((c) => c.high));
+  const latestLow = Math.min(...candles.slice(-3).map((c) => c.low));
+
+  const clusterSwings = (items: SwingPoint[], kind: 'EQH' | 'EQL') => {
+    const used = new Set<number>();
+    for (let i = 0; i < items.length; i++) {
+      if (used.has(i)) continue;
+      const anchor = items[i];
+      const tol = Math.max(anchor.price * 0.0012, 10 ** -precision * 5);
+      const group = [anchor];
+      for (let j = i + 1; j < items.length; j++) {
+        if (!used.has(j) && Math.abs(items[j].price - anchor.price) <= tol) {
+          used.add(j);
+          group.push(items[j]);
+        }
+      }
+      if (group.length >= 2) {
+        const level = roundVal(group.reduce((a, b) => a + b.price, 0) / group.length, precision);
+        const lastIdx = Math.max(...group.map((g) => g.index));
+        const subsequentBars = candles.slice(lastIdx + 1);
+        const swept =
+          kind === 'EQH'
+            ? subsequentBars.some((b) => b.high > level) || latestHigh > level
+            : subsequentBars.some((b) => b.low < level) || latestLow < level;
+        pools.push({
+          kind,
+          level,
+          touches: group.length,
+          swept,
+          timestamps: group.map((g) => g.timestamp),
+        });
+      }
+    }
+  };
+
+  clusterSwings(swings.filter((s) => s.kind === 'BSL_HIGH'), 'EQH');
+  clusterSwings(swings.filter((s) => s.kind === 'SSL_LOW'), 'EQL');
+  return pools.slice(-6);
+}
+
+export function detectMicroChannelState(candles: Candle[], precision = 2): MicroChannelState {
+  const recent = candles.slice(-12);
+  if (recent.length < 4) {
+    const cur = candles[candles.length - 1]?.close ?? 0;
+    return {
+      direction: 'CONSOLIDATION',
+      slopePct: 0,
+      higherHighsCount: 0,
+      higherLowsCount: 0,
+      lowerHighsCount: 0,
+      lowerLowsCount: 0,
+      localizedMssFromExtreme: 'NONE',
+      extremePrice: roundVal(cur, precision),
+    };
+  }
+
+  let hh = 0;
+  let hl = 0;
+  let lh = 0;
+  let ll = 0;
+  for (let i = 1; i < recent.length; i++) {
+    if (recent[i].high > recent[i - 1].high) hh++;
+    else if (recent[i].high < recent[i - 1].high) lh++;
+    if (recent[i].low > recent[i - 1].low) hl++;
+    else if (recent[i].low < recent[i - 1].low) ll++;
+  }
+
+  const firstClose = recent[0].close || 1;
+  const lastClose = recent[recent.length - 1].close;
+  const slopePct = roundVal(((lastClose - firstClose) / firstClose) * 100, 3);
+
+  const minBarIdx = recent.reduce((best, c, idx) => (c.low < recent[best].low ? idx : best), 0);
+  const maxBarIdx = recent.reduce((best, c, idx) => (c.high > recent[best].high ? idx : best), 0);
+
+  let localizedMssFromExtreme: MicroChannelState['localizedMssFromExtreme'] = 'NONE';
+  let extremePrice = lastClose;
+
+  if (minBarIdx < recent.length - 2 && slopePct > 0.03) {
+    const bounceHigh = Math.max(...recent.slice(Math.max(0, minBarIdx - 2), minBarIdx + 1).map((c) => c.high));
+    if (recent.slice(minBarIdx + 1).some((c) => c.close > bounceHigh)) {
+      localizedMssFromExtreme = 'BULLISH';
+      extremePrice = roundVal(recent[minBarIdx].low, precision);
+    }
+  } else if (maxBarIdx < recent.length - 2 && slopePct < -0.03) {
+    const dropLow = Math.min(...recent.slice(Math.max(0, maxBarIdx - 2), maxBarIdx + 1).map((c) => c.low));
+    if (recent.slice(maxBarIdx + 1).some((c) => c.close < dropLow)) {
+      localizedMssFromExtreme = 'BEARISH';
+      extremePrice = roundVal(recent[maxBarIdx].high, precision);
+    }
+  }
+
+  const direction: MicroChannelState['direction'] =
+    hh + hl >= lh + ll + 3 && slopePct > 0
+      ? 'BULLISH_CHANNEL'
+      : lh + ll >= hh + hl + 3 && slopePct < 0
+        ? 'BEARISH_CHANNEL'
+        : 'CONSOLIDATION';
+
+  return {
+    direction,
+    slopePct,
+    higherHighsCount: hh,
+    higherLowsCount: hl,
+    lowerHighsCount: lh,
+    lowerLowsCount: ll,
+    localizedMssFromExtreme,
+    extremePrice,
+  };
+}
+
+export function analyzeFullTimeframeStructure(
+  candles: Candle[],
+  timeframe: string,
+  precision = 2,
+): TimeframeIctDossier | null {
+  if (!candles || candles.length < 5) return null;
+  const metrics = computeMarketSnapshotMetrics(candles, precision);
+  if (!metrics) return null;
+
+  const currentCandleRaw = candles[candles.length - 1];
+  const currentCandle: Candle = {
+    ...currentCandleRaw,
+    open: roundVal(currentCandleRaw.open, precision),
+    high: roundVal(currentCandleRaw.high, precision),
+    low: roundVal(currentCandleRaw.low, precision),
+    close: roundVal(currentCandleRaw.close, precision),
+  };
+
+  const swings = detectSwings(candles, candles.length >= 20 ? 2 : 1);
+  const sweep = detectLatestSweep(candles, swings);
+  const cisd = detectCisd(candles, precision);
+  const mss = sweep
+    ? detectMss(candles, swings, sweep)
+    : { confirmed: false, brokenLevel: null, breakIndex: null, timestamp: null };
+
+  const bullFvgs = detectFvgs(candles, 1, 'BULLISH').filter((f) => !f.mitigated).slice(-4);
+  const bearFvgs = detectFvgs(candles, 1, 'BEARISH').filter((f) => !f.mitigated).slice(-4);
+  const ifvgs = detectIfvgs(candles, precision);
+  const orderBlocks = detectOrderBlocks(candles, precision);
+  const breakersAndUnicorns = detectBreakersAndUnicorns(candles, orderBlocks, bullFvgs, bearFvgs, precision);
+  const obsidianWicks = detectObsidianWicks(candles, swings, precision);
+  const liquidityPools = detectLiquidityPools(candles, swings, precision);
+  const microChannel = detectMicroChannelState(candles, precision);
+
+  let bias: TimeframeIctDossier['bias'] = 'NEUTRAL';
+  if (mss.confirmed && sweep) {
+    bias = sweep.expectedDirection === 'BULLISH' ? 'BULLISH' : 'BEARISH';
+  } else if (cisd.confirmed && cisd.direction !== 'NEUTRAL') {
+    bias = cisd.direction;
+  } else if (metrics.positionInRangePct >= 55 && currentCandle.close >= currentCandle.open) {
+    bias = 'BULLISH';
+  } else if (metrics.positionInRangePct <= 45 && currentCandle.close <= currentCandle.open) {
+    bias = 'BEARISH';
+  } else {
+    bias = currentCandle.close >= metrics.equilibrium50 ? 'BULLISH' : 'BEARISH';
+  }
+
+  let po3Phase: TimeframeIctDossier['po3Phase'] = 'ACCUMULATION';
+  if (sweep && !mss.confirmed) {
+    po3Phase = 'MANIPULATION';
+  } else if (mss.confirmed && (bullFvgs.length > 0 || bearFvgs.length > 0)) {
+    po3Phase =
+      microChannel.localizedMssFromExtreme !== 'NONE' && microChannel.localizedMssFromExtreme !== bias
+        ? 'RETRACEMENT_REPRICING'
+        : 'EXPANSION_DISTRIBUTION';
+  } else if (metrics.positionInRangePct <= 25 || metrics.positionInRangePct >= 75) {
+    po3Phase = 'EXPANSION_DISTRIBUTION';
+  } else if (microChannel.direction !== 'CONSOLIDATION') {
+    po3Phase = 'RETRACEMENT_REPRICING';
+  }
+
+  const latestBullFvg = bullFvgs[bullFvgs.length - 1];
+  const latestBearFvg = bearFvgs[bearFvgs.length - 1];
+  const latestOb = orderBlocks.filter((o) => !o.mitigated).slice(-1)[0];
+  const latestUnicorn = breakersAndUnicorns[breakersAndUnicorns.length - 1];
+  const latestWick = obsidianWicks[obsidianWicks.length - 1];
+
+  const parts = [
+    `${timeframe}: OHLC(${currentCandle.open}/${currentCandle.high}/${currentCandle.low}/${currentCandle.close})`,
+    `Range[${metrics.rangeLow}..${metrics.rangeHigh}] EQ50=${metrics.equilibrium50} (${metrics.zoneLabel} ${metrics.positionInRangePct}%)`,
+    `Bias=${bias} PO3=${po3Phase}`,
+    sweep ? `Sweep=${sweep.sweptPoolKind}@${sweep.sweptLevel}(ext=${sweep.extremePrice})` : 'Sweep=none',
+    cisd.confirmed ? `CISD=${cisd.direction}@${cisd.referenceOpenLevel}` : 'CISD=pending',
+    mss.confirmed ? `MSS=${mss.brokenLevel}` : 'MSS=pending',
+    latestBullFvg ? `BullFVG=[${latestBullFvg.low}-${latestBullFvg.high} CE=${latestBullFvg.consequentEncroachment}]` : '',
+    latestBearFvg ? `BearFVG=[${latestBearFvg.low}-${latestBearFvg.high} CE=${latestBearFvg.consequentEncroachment}]` : '',
+    latestOb ? `ActiveOB(${latestOb.direction})=[${latestOb.low}-${latestOb.high} MT=${latestOb.meanThreshold50}]` : '',
+    latestUnicorn ? `${latestUnicorn.kind}(${latestUnicorn.direction})=[${latestUnicorn.low}-${latestUnicorn.high}]` : '',
+    ifvgs.length ? `IFVG(${ifvgs[ifvgs.length - 1].direction})=[${ifvgs[ifvgs.length - 1].low}-${ifvgs[ifvgs.length - 1].high}]` : '',
+    latestWick ? `ObsidianWick(${latestWick.direction})=${latestWick.wickLow}-${latestWick.wickHigh} CE=${latestWick.ce50}` : '',
+    liquidityPools.length
+      ? `Pools=${liquidityPools.map((p) => `${p.kind}@${p.level}${p.swept ? '(swept)' : ''}`).join(',')}`
+      : '',
+    `Micro=${microChannel.direction}(slope=${microChannel.slopePct}%,locMSS=${microChannel.localizedMssFromExtreme})`,
+  ].filter(Boolean);
+
+  return {
+    timeframe,
+    barCount: candles.length,
+    precision,
+    currentCandle,
+    metrics,
+    bias,
+    po3Phase,
+    sweep,
+    cisd,
+    mss,
+    bullishFvgs: bullFvgs,
+    bearishFvgs: bearFvgs,
+    ifvgs,
+    orderBlocks,
+    breakersAndUnicorns,
+    obsidianWicks,
+    liquidityPools,
+    microChannel,
+    summaryLine: parts.join(' | '),
+  };
+}
+
 
 

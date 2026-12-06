@@ -24,6 +24,17 @@ export interface LiveFeedPayload {
     mitigated: boolean;
   } | null;
   ictDossier?: TimeframeIctDossier | null;
+  liveQuote?: {
+    ok: boolean;
+    source: string;
+    tvSymbol: string;
+    code: string;
+    bid: number;
+    ask: number;
+    mid: number;
+    change24hPct: number | null;
+    timestampMs: number;
+  } | null;
   error?: string;
 }
 

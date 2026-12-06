@@ -54,6 +54,7 @@ import {
   deriveQuantBracketFromSetup,
   type TimeMachineResult,
 } from '../lib/dayTraderQuant';
+import { filterFramesForSymbol, verifyChartLoadReadiness } from '../lib/priceIntegrity';
 import { FiveMinSdOverlayChart } from './FiveMinSdOverlayChart';
 import { MasterStandardReport } from './MasterStandardReport';
 import { CapturedChartFrame, TradingViewChartPanel } from './TradingViewChartPanel';
@@ -85,10 +86,33 @@ interface AutoScanProgress {
 interface UploadedFrame {
   id: string;
   timeframe: string;
+  symbol?: string;
+  source?: CapturedChartFrame['source'];
   mimeType: string;
   dataBase64: string;
   previewUrl: string;
   capturedAtNy?: string;
+}
+
+export interface IctDeskTelemetrySummary {
+  symbol: string;
+  correlatedSymbol: string;
+  timeframe: string;
+  lastPrice: number | null;
+  liveQuoteMid: number | null;
+  chartLoaded: boolean;
+  framesCaptured: string[];
+  fiveMinCandlesCount: number;
+  fiveMinSource: string;
+  quantBias: string | null;
+  quantScore: number | null;
+  fvgSummary: string | null;
+  sdLevels: { sd1?: number; sd2?: number; sd4?: number } | null;
+  candles: Candle[];
+  dossier: TimeframeIctDossier | null;
+  analysis: IctSetupAnalysis | null;
+  liveQuote?: { ok?: boolean; mid?: number; bid?: number; ask?: number } | null;
+  reportExcerpt?: string | null;
 }
 
 interface CopilotMessage {
@@ -119,6 +143,8 @@ interface IctDexterViewProps {
   ) => boolean;
   themeMode?: ThemeMode;
   ictDirective?: { nonce: number; directive: IctVoiceDirective } | null;
+  appContextSummary?: string;
+  onIctTelemetryChange?: (telemetry: IctDeskTelemetrySummary) => void;
   onJournalSynced?: (payload: {
     trades: TradeRecord[];
     ruleWeights: RuleWeightRecord[];
@@ -145,6 +171,8 @@ export function IctDexterView({
   onSendLiveVisionFrame,
   themeMode = 'dark',
   ictDirective = null,
+  appContextSummary = '',
+  onIctTelemetryChange,
   onJournalSynced,
 }: IctDexterViewProps) {
   // TradingView interactive chart + SMT + Live Vision state
@@ -175,6 +203,12 @@ export function IctDexterView({
   const [fiveMinPrecision, setFiveMinPrecision] = useState<number>(2);
   const [fiveMinDossier, setFiveMinDossier] = useState<TimeframeIctDossier | null>(null);
   const [fiveMinSyncLoading, setFiveMinSyncLoading] = useState<boolean>(false);
+  const [fiveMinFeedError, setFiveMinFeedError] = useState<string | null>(null);
+  const [chartIframeLoadedInfo, setChartIframeLoadedInfo] = useState<{
+    symbol: string;
+    tvInterval: string;
+    slotName: string;
+  } | null>(null);
   const [anchorHighInput, setAnchorHighInput] = useState('21456.5');
   const [anchorLowInput, setAnchorLowInput] = useState('21380.0');
   const [slBufferInput, setSlBufferInput] = useState('0.5');
@@ -218,6 +252,8 @@ export function IctDexterView({
 
   const framesRef = useRef<UploadedFrame[]>(frames);
   framesRef.current = frames;
+  const activeTvSymbolRef = useRef<string>(tvSymbol);
+  activeTvSymbolRef.current = tvSymbol;
   const accountBudgetRef = useRef<string>(accountBudgetInput);
   accountBudgetRef.current = accountBudgetInput;
   const simSeqRef = useRef(0);
@@ -225,9 +261,42 @@ export function IctDexterView({
   const pixelCapturerRef = useRef<((tfSlot: string) => boolean) | null>(null);
   const lastLoadedTvKeyRef = useRef<string | null>(null);
   const tvLoadWaiterRef = useRef<{
+    expectedSymbol: string;
     expectedInterval: string;
     resolve: () => void;
   } | null>(null);
+
+  const resetAssetScopedState = useCallback((canonicalSym: string, clearMarketCandles = true) => {
+    const normalized = normalizeTradingViewSymbol(canonicalSym);
+    activeTvSymbolRef.current = normalized;
+    simSeqRef.current += 1;
+    lastLoadedTvKeyRef.current = null;
+    if (tvLoadWaiterRef.current) {
+      const resolve = tvLoadWaiterRef.current.resolve;
+      tvLoadWaiterRef.current = null;
+      resolve();
+    }
+    setChartIframeLoadedInfo(null);
+    setFrames([]);
+    setAiReport(null);
+    setAiError(null);
+    setAnalysis(null);
+    setDayTraderSuite(null);
+    setSimError(null);
+    setLatestLiveSnap(null);
+    setFiveMinDossier(null);
+    setFiveMinFeedError(null);
+    setVerifyFeedback(null);
+    if (clearMarketCandles) {
+      setCandles([]);
+      setReal5mCandles([]);
+      setFiveMinSource('pending');
+      setFiveMinPrecision(inferPrecisionForSym(normalized, 2));
+      setAnchorHighInput('');
+      setAnchorLowInput('');
+      setEngineError(null);
+    }
+  }, []);
 
   const ipdaTimeLive = useMemo(() => {
     if (latestLiveSnap?.ipdaTime) return latestLiveSnap.ipdaTime;
@@ -265,6 +334,20 @@ export function IctDexterView({
     customTf = timeframe,
     customPrecision?: number,
   ) {
+    // Prevent running calculations on stale US100/EURUSD bars if the user typed a different Quant Symbol
+    const requestedCanonical = normalizeTradingViewSymbol(customSymbol);
+    const activeCanonical = normalizeTradingViewSymbol(activeTvSymbolRef.current);
+    if (customCandles === candles && requestedCanonical !== activeCanonical) {
+      handleTvSymbolChange(customSymbol);
+      return;
+    }
+    if (!Array.isArray(customCandles) || customCandles.length < 5) {
+      setEngineError(
+        `No verified ${customTf} OHLC candles loaded for ${customSymbol} yet. Click "Sync 5M" or inspect the Live Terminal chart first.`,
+      );
+      return;
+    }
+
     setEngineLoading(true);
     setEngineError(null);
     const derivedPrecision =
@@ -560,25 +643,65 @@ export function IctDexterView({
   }
 
   const syncReal5mOverlay = useCallback(
-    async (targetSym: string, targetCorrSym: string, alsoUpdateQuant = true) => {
+    async (targetSym: string, targetCorrSym: string, alsoUpdateQuant = true): Promise<LiveMtfPairResponse | null> => {
+      const canonicalTarget = normalizeTradingViewSymbol(targetSym);
       setFiveMinSyncLoading(true);
+      setFiveMinFeedError(null);
       try {
         const qs = new URLSearchParams({
-          symbol: normalizeTradingViewSymbol(targetSym),
+          symbol: canonicalTarget,
           tf: '5M',
           correlated: normalizeTradingViewSymbol(targetCorrSym),
         });
         const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
-        if (!resp.ok) return;
+        if (!resp.ok) return null;
         const snap = (await resp.json()) as LiveMtfPairResponse;
-        if (!snap.primary?.ok || snap.primary.candles.length < 5) return;
+        if (normalizeTradingViewSymbol(activeTvSymbolRef.current) !== canonicalTarget) {
+          return null;
+        }
+
+        setLatestLiveSnap((prev) =>
+          prev && normalizeTradingViewSymbol(prev.primary.tvSymbol) === canonicalTarget && !snap.primary?.ok && prev.primary?.ok
+            ? {
+                ...prev,
+                primary: {
+                  ...prev.primary,
+                  liveQuote: snap.primary?.liveQuote ?? prev.primary.liveQuote,
+                },
+              }
+            : snap,
+        );
+
+        const prec = snap.primary?.precision ?? inferPrecisionForSym(targetSym, 2);
+        setFiveMinPrecision(prec);
+
+        if (!snap.primary?.ok || snap.primary.candles.length < 5) {
+          setReal5mCandles([]);
+          setFiveMinSource(snap.primary?.liveQuote?.ok ? 'live_ws_quote' : 'unavailable');
+          setFiveMinDossier(null);
+          setFiveMinFeedError(
+            snap.primary?.error ??
+              `Real 5M historical bars for ${canonicalTarget} are temporarily unavailable.`,
+          );
+          if (alsoUpdateQuant) {
+            setCandles([]);
+            setAnalysis(null);
+            setDayTraderSuite(null);
+            const mid = snap.primary?.liveQuote?.mid;
+            if (typeof mid === 'number' && Number.isFinite(mid)) {
+              setEngineError(
+                `5M OHLC bars temporarily rate-limited for ${canonicalTarget}; verified Live WS Spot is ${mid.toFixed(prec)}. Retry Sync 5M shortly or view Live Terminal 5M.`,
+              );
+            }
+          }
+          return snap;
+        }
 
         const slice5m = snap.primary.candles.slice(-45);
-        const prec = snap.primary.precision ?? inferPrecisionForSym(targetSym, 2);
         setReal5mCandles(slice5m);
         setFiveMinSource(snap.primary.source);
-        setFiveMinPrecision(prec);
         setFiveMinDossier(snap.primary.ictDossier ?? null);
+        setFiveMinFeedError(null);
 
         if (alsoUpdateQuant && snap.primary.metrics) {
           const m = snap.primary.metrics;
@@ -614,8 +737,9 @@ export function IctDexterView({
             prec,
           );
         }
+        return snap;
       } catch {
-        // Keep last valid 5M candles if offline or rate-limited
+        return null;
       } finally {
         setFiveMinSyncLoading(false);
       }
@@ -645,6 +769,7 @@ export function IctDexterView({
 
   function loadPreset(preset: 'NQ' | 'EURUSD' | 'V75' | 'PAINX400' | 'FXVOL40') {
     if (preset === 'V75') {
+      resetAssetScopedState('DERIV:VOLATILITY_75_INDEX', true);
       setTvSymbol('DERIV:VOLATILITY_75_INDEX');
       setCorrelatedSmtSymbol('DERIV:VOLATILITY_100_INDEX');
       setSymbol('VOLATILITY_75_INDEX');
@@ -654,6 +779,7 @@ export function IctDexterView({
       return;
     }
     if (preset === 'PAINX400') {
+      resetAssetScopedState('WELTRADE:PainX-400', true);
       setTvSymbol('WELTRADE:PainX-400');
       setCorrelatedSmtSymbol('WELTRADE:GainX-400');
       setSymbol('PainX-400');
@@ -663,6 +789,7 @@ export function IctDexterView({
       return;
     }
     if (preset === 'FXVOL40') {
+      resetAssetScopedState('WELTRADE:FX-Vol-40', true);
       setTvSymbol('WELTRADE:FX-Vol-40');
       setCorrelatedSmtSymbol('WELTRADE:SFX-Vol-40');
       setSymbol('FX-Vol-40');
@@ -672,6 +799,7 @@ export function IctDexterView({
       return;
     }
     if (preset === 'NQ') {
+      resetAssetScopedState('CAPITALCOM:US100', false);
       setTvSymbol('CAPITALCOM:US100');
       setCorrelatedSmtSymbol('CAPITALCOM:US500');
       setSymbol('NQ1!');
@@ -697,6 +825,7 @@ export function IctDexterView({
       );
       void fetchAndCaptureTf('CAPITALCOM:US100', 'CAPITALCOM:US500', activeTvTf.slotName, false, false);
     } else {
+      resetAssetScopedState('FX:EURUSD', false);
       setTvSymbol('FX:EURUSD');
       setCorrelatedSmtSymbol('CAPITALCOM:DXY');
       setSymbol('EURUSD');
@@ -728,6 +857,8 @@ export function IctDexterView({
     const newFrame: UploadedFrame = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       timeframe: captured.timeframe,
+      symbol: captured.symbol ?? normalizeTradingViewSymbol(activeTvSymbolRef.current),
+      source: captured.source,
       mimeType: captured.mimeType,
       dataBase64: captured.dataBase64,
       previewUrl: captured.previewUrl,
@@ -749,14 +880,18 @@ export function IctDexterView({
       announceVoice: boolean,
       syncQuantPanel = false,
     ): Promise<UploadedFrame | null> => {
+      const canonicalTarget = normalizeTradingViewSymbol(targetSym);
       try {
         const qs = new URLSearchParams({
-          symbol: normalizeTradingViewSymbol(targetSym),
+          symbol: canonicalTarget,
           tf: tfSlot,
           correlated: normalizeTradingViewSymbol(targetCorrSym),
         });
         const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
         const snap = (await resp.json()) as LiveMtfPairResponse;
+        if (normalizeTradingViewSymbol(activeTvSymbolRef.current) !== canonicalTarget) {
+          return null;
+        }
         setLatestLiveSnap(snap);
 
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
@@ -768,6 +903,7 @@ export function IctDexterView({
           setFiveMinSource(snap.primary.source);
           setFiveMinPrecision(snap.primary.precision ?? 2);
           setFiveMinDossier(snap.primary.ictDossier ?? null);
+          setFiveMinFeedError(null);
         }
 
         if (syncQuantPanel && snap.primary.candles.length >= 10 && snap.primary.metrics) {
@@ -814,6 +950,8 @@ export function IctDexterView({
         const captured: UploadedFrame = {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           timeframe: tfSlot,
+          symbol: snap.primary.tvSymbol,
+          source: 'live_feed',
           mimeType: rendered.mimeType,
           dataBase64: rendered.dataBase64,
           previewUrl: rendered.previewUrl,
@@ -846,6 +984,9 @@ export function IctDexterView({
     (nextSym: string) => {
       const normalized = normalizeTradingViewSymbol(nextSym);
       const nextCorr = getCorrelatedSmtSymbol(normalized);
+      if (normalized !== normalizeTradingViewSymbol(activeTvSymbolRef.current)) {
+        resetAssetScopedState(normalized, true);
+      }
       setTvSymbol(normalized);
       setCorrelatedSmtSymbol(nextCorr);
       const shortName = normalized.split(':')[1] ?? normalized;
@@ -857,7 +998,7 @@ export function IctDexterView({
         void fetchAndCaptureTf(normalized, nextCorr, '5M', false, false);
       }
     },
-    [activeTvTf.slotName, fetchAndCaptureTf, syncReal5mOverlay],
+    [activeTvTf.slotName, fetchAndCaptureTf, resetAssetScopedState, syncReal5mOverlay],
   );
 
   const handleCorrelatedSmtChange = useCallback(
@@ -907,22 +1048,60 @@ export function IctDexterView({
 
   const handleAnalyzeChartStack = useCallback(
     async (explicitFrames?: UploadedFrame[]) => {
+      if (aiLoading) return;
+      const canonicalTvSym = normalizeTradingViewSymbol(tvSymbol);
       const sourceFrames = explicitFrames ?? framesRef.current;
-      if (sourceFrames.length === 0 || aiLoading) return;
+      const { matching: matchingFrames, rejectedCount } = filterFramesForSymbol(
+        sourceFrames,
+        canonicalTvSym,
+      );
+
+      if (matchingFrames.length === 0) {
+        setAiError(
+          rejectedCount > 0
+            ? `Rejected ${rejectedCount} stale frame(s) belonging to another asset. Capture or attach chart frames for ${canonicalTvSym} before running 10-Section analysis.`
+            : `No chart frames captured yet for ${canonicalTvSym}. Click "Auto-Scan All 8 TFs" or attach/paste a chart image first.`,
+        );
+        return;
+      }
+
+      const snapMatchesTarget =
+        Boolean(latestLiveSnap?.primary?.tvSymbol) &&
+        normalizeTradingViewSymbol(latestLiveSnap!.primary.tvSymbol) === canonicalTvSym;
+
+      const readiness = verifyChartLoadReadiness({
+        targetSymbol: canonicalTvSym,
+        iframeLoaded: Boolean(chartIframeLoadedInfo),
+        iframeLoadedSymbol: chartIframeLoadedInfo?.symbol ?? null,
+        liveFeedSymbol: snapMatchesTarget ? latestLiveSnap?.primary?.tvSymbol : null,
+        liveFeedOk: snapMatchesTarget ? Boolean(latestLiveSnap?.primary?.ok) : false,
+        liveFeedCandlesCount: snapMatchesTarget ? latestLiveSnap?.primary?.candles?.length ?? 0 : 0,
+        liveQuoteOk: snapMatchesTarget ? Boolean(latestLiveSnap?.primary?.liveQuote?.ok) : false,
+        liveQuoteSymbol: snapMatchesTarget ? latestLiveSnap?.primary?.liveQuote?.tvSymbol : null,
+        uploadedFramesCount: matchingFrames.length,
+      });
+
+      if (!readiness.ready) {
+        setAiError(readiness.reason ?? `Chart is not verified loaded for ${canonicalTvSym} yet.`);
+        return;
+      }
+
       setAiLoading(true);
       setAiError(null);
       try {
-        const ordered = [...sourceFrames].sort(
+        const ordered = [...matchingFrames].sort(
           (a, b) => TIMEFRAME_OPTIONS.indexOf(a.timeframe) - TIMEFRAME_OPTIONS.indexOf(b.timeframe),
         );
 
         const chartStateSummary = [
-          analysis?.dexterlabSd
-            ? `Quantitative Reference: Bias=${analysis.verdict}, Confluence=${analysis.confluenceScore}/10, SD[-1.0=${analysis.dexterlabSd.sdNeg1_0}, -2.0=${analysis.dexterlabSd.sdNeg2_0}, -2.5=${analysis.dexterlabSd.sdNeg2_5}, -4.0=${analysis.dexterlabSd.sdNeg4_0}]`
+          analysis && normalizeTradingViewSymbol(analysis.symbol) === canonicalTvSym && analysis.dexterlabSd
+            ? `Quantitative Reference (${canonicalTvSym}): Bias=${analysis.verdict}, Confluence=${analysis.confluenceScore}/10, SD[-1.0=${analysis.dexterlabSd.sdNeg1_0}, -2.0=${analysis.dexterlabSd.sdNeg2_0}, -2.5=${analysis.dexterlabSd.sdNeg2_5}, -4.0=${analysis.dexterlabSd.sdNeg4_0}]`
             : '',
-          latestLiveSnap?.primary?.metrics
+          snapMatchesTarget && latestLiveSnap?.primary?.metrics
             ? `Live Feed Snapshot (${latestLiveSnap.primary.tvSymbol}): Last=${latestLiveSnap.primary.metrics.lastClose}, EQ50=${latestLiveSnap.primary.metrics.equilibrium50} (${latestLiveSnap.primary.metrics.zoneLabel}), ${latestLiveSnap.smtComparisonSummary}`
-            : '',
+            : snapMatchesTarget && latestLiveSnap?.primary?.liveQuote?.ok
+              ? `Live Quote Snapshot (${latestLiveSnap.primary.tvSymbol}): Bid=${latestLiveSnap.primary.liveQuote.bid}, Ask=${latestLiveSnap.primary.liveQuote.ask}, Mid=${latestLiveSnap.primary.liveQuote.mid}`
+              : '',
         ]
           .filter(Boolean)
           .join(' | ');
@@ -931,17 +1110,21 @@ export function IctDexterView({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            symbol: tvSymbol,
+            symbol: canonicalTvSym,
             correlatedSymbol: correlatedSmtSymbol,
             tradingViewInterval: activeTvTf.slotName,
             frames: ordered.map((f) => ({
               timeframe: f.timeframe,
+              symbol: f.symbol ?? canonicalTvSym,
+              source: f.source,
               mimeType: f.mimeType,
               dataBase64: f.dataBase64,
               capturedAtNy: f.capturedAtNy,
             })),
-            anchorHigh: anchorHighInput.trim() ? Number(anchorHighInput) : undefined,
-            anchorLow: anchorLowInput.trim() ? Number(anchorLowInput) : undefined,
+            anchorHigh:
+              anchorHighInput.trim() && real5mCandles.length > 0 ? Number(anchorHighInput) : undefined,
+            anchorLow:
+              anchorLowInput.trim() && real5mCandles.length > 0 ? Number(anchorLowInput) : undefined,
             notes: aiNotes,
             chartStateSummary: chartStateSummary || undefined,
             accountBudgetUsd: Number(accountBudgetRef.current) || 5000,
@@ -958,7 +1141,7 @@ export function IctDexterView({
         }
         if (data.dossier) {
           setDossier(data.dossier);
-          void refreshAssetLedger(tvSymbol);
+          void refreshAssetLedger(canonicalTvSym);
         }
         setCopilotMessages((prev) => [
           ...prev,
@@ -966,7 +1149,7 @@ export function IctDexterView({
             id: `${Date.now()}-master`,
             role: 'jarvis',
             timeframe: activeTvTf.slotName,
-            text: `Completed full 10-Section + 9.5 MASTER STANDARD ANALYSIS for ${tvSymbol} and archived it to persistent IPDA Asset Memory.`,
+            text: `Completed full 10-Section + 9.5 MASTER STANDARD ANALYSIS for ${canonicalTvSym} and archived it to persistent IPDA Asset Memory.`,
           },
         ]);
       } catch (err) {
@@ -976,15 +1159,17 @@ export function IctDexterView({
       }
     },
     [
-      accountBudgetInput,
       activeTvTf.slotName,
       aiLoading,
       aiNotes,
       analysis,
       anchorHighInput,
       anchorLowInput,
+      chartIframeLoadedInfo,
       correlatedSmtSymbol,
       latestLiveSnap,
+      real5mCandles.length,
+      refreshAssetLedger,
       tvSymbol,
     ],
   );
@@ -996,6 +1181,10 @@ export function IctDexterView({
     if (directive.type === 'ict_navigate') {
       const nextSym = directive.symbol ? normalizeTradingViewSymbol(directive.symbol) : tvSymbol;
       const nextCorr = directive.symbol ? getCorrelatedSmtSymbol(nextSym) : correlatedSmtSymbol;
+      const symbolChanged = Boolean(directive.symbol) && nextSym !== normalizeTradingViewSymbol(activeTvSymbolRef.current);
+      if (symbolChanged) {
+        resetAssetScopedState(nextSym, true);
+      }
       if (directive.symbol) {
         setTvSymbol(nextSym);
         setCorrelatedSmtSymbol(nextCorr);
@@ -1013,6 +1202,9 @@ export function IctDexterView({
         : activeTvTf;
       setActiveTvTf(matchedTf);
       setSelectedSlotTf(matchedTf.slotName);
+      if (symbolChanged) {
+        void syncReal5mOverlay(nextSym, nextCorr, true);
+      }
       if (liveFeedVisionEnabled) {
         void fetchAndCaptureTf(nextSym, nextCorr, matchedTf.slotName, false, Boolean(directive.symbol));
       }
@@ -1039,8 +1231,20 @@ export function IctDexterView({
 
   const handleChartIframeLoaded = useCallback(
     (info: { symbol: string; tvInterval: string; slotName: string; embedUrl: string }) => {
-      lastLoadedTvKeyRef.current = `${info.symbol}|${info.tvInterval}`;
-      if (tvLoadWaiterRef.current && tvLoadWaiterRef.current.expectedInterval === info.tvInterval) {
+      const canonicalInfoSym = normalizeTradingViewSymbol(info.symbol);
+      lastLoadedTvKeyRef.current = `${canonicalInfoSym}|${info.tvInterval}`;
+      if (normalizeTradingViewSymbol(activeTvSymbolRef.current) === canonicalInfoSym) {
+        setChartIframeLoadedInfo({
+          symbol: canonicalInfoSym,
+          tvInterval: info.tvInterval,
+          slotName: info.slotName,
+        });
+      }
+      if (
+        tvLoadWaiterRef.current &&
+        tvLoadWaiterRef.current.expectedSymbol === canonicalInfoSym &&
+        tvLoadWaiterRef.current.expectedInterval === info.tvInterval
+      ) {
         const resolve = tvLoadWaiterRef.current.resolve;
         tvLoadWaiterRef.current = null;
         resolve();
@@ -1057,12 +1261,16 @@ export function IctDexterView({
     }
     return new Promise((resolve) => {
       const timer = window.setTimeout(() => {
-        if (tvLoadWaiterRef.current?.expectedInterval === targetTvInterval) {
+        if (
+          tvLoadWaiterRef.current?.expectedSymbol === normalizedSym &&
+          tvLoadWaiterRef.current?.expectedInterval === targetTvInterval
+        ) {
           tvLoadWaiterRef.current = null;
         }
         resolve();
       }, timeoutMs);
       tvLoadWaiterRef.current = {
+        expectedSymbol: normalizedSym,
         expectedInterval: targetTvInterval,
         resolve: () => {
           window.clearTimeout(timer);
@@ -1083,6 +1291,8 @@ export function IctDexterView({
 
   async function handleAutoScanAll8Tfs() {
     if (autoScanLoading || aiLoading) return;
+    const scanTargetSymbol = normalizeTradingViewSymbol(tvSymbol);
+    const scanCorrSymbol = normalizeTradingViewSymbol(correlatedSmtSymbol);
     cancelAutoScanRef.current = false;
     setAutoScanLoading(true);
     setAiError(null);
@@ -1095,6 +1305,7 @@ export function IctDexterView({
     try {
       for (let idx = 0; idx < TOP_DOWN_SEQUENCE.length; idx++) {
         if (cancelAutoScanRef.current) break;
+        if (normalizeTradingViewSymbol(activeTvSymbolRef.current) !== scanTargetSymbol) break;
 
         const tfSlot = TOP_DOWN_SEQUENCE[idx];
         const tfObj = TV_TIMEFRAMES.find((t) => t.slotName === tfSlot);
@@ -1110,13 +1321,13 @@ export function IctDexterView({
           total: TOP_DOWN_SEQUENCE.length,
           timeframe: tfSlot,
           phase: 'WAITING_TV_LOAD',
-          statusText: `Step ${idx + 1}/8 (${tfSlot}): Loading TradingView chart & waiting for candles to render...`,
+          statusText: `Step ${idx + 1}/8 (${tfSlot}): Loading ${scanTargetSymbol} chart & waiting for candles to render...`,
         });
 
-        // Wait for the TradingView iframe to fire onLoad for this interval, then allow chart canvas settle
-        await waitForTvChartToLoad(tvSymbol, tvInterval, 6500);
+        // Wait for the chart terminal iframe to fire onLoad for this EXACT symbol + interval
+        await waitForTvChartToLoad(scanTargetSymbol, tvInterval, 6500);
         if (cancelAutoScanRef.current) break;
-        await sleep(850);
+        await sleep(750);
         if (cancelAutoScanRef.current) break;
 
         setScanProgress({
@@ -1124,7 +1335,7 @@ export function IctDexterView({
           total: TOP_DOWN_SEQUENCE.length,
           timeframe: tfSlot,
           phase: 'CAPTURING_CHART',
-          statusText: `Step ${idx + 1}/8 (${tfSlot}): Chart loaded — capturing OHLC structure, PD arrays & SMT state...`,
+          statusText: `Step ${idx + 1}/8 (${tfSlot}): ${scanTargetSymbol} loaded — capturing OHLC structure, PD arrays & SMT state...`,
         });
 
         if (pixelCapturerRef.current) {
@@ -1132,20 +1343,20 @@ export function IctDexterView({
         }
 
         const shouldSyncQuant = tfSlot === '5M' || tfSlot === '1M';
-        let frame = await fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, tfSlot, false, shouldSyncQuant);
+        let frame = await fetchAndCaptureTf(scanTargetSymbol, scanCorrSymbol, tfSlot, false, shouldSyncQuant);
         if (!frame && !cancelAutoScanRef.current) {
-          await sleep(450);
-          frame = await fetchAndCaptureTf(tvSymbol, correlatedSmtSymbol, tfSlot, false, shouldSyncQuant);
+          await sleep(500);
+          frame = await fetchAndCaptureTf(scanTargetSymbol, scanCorrSymbol, tfSlot, false, shouldSyncQuant);
         }
         if (frame) {
           collected.push(frame);
         }
-        await sleep(250);
+        await sleep(300);
       }
 
       if (cancelAutoScanRef.current) {
         setAiError(
-          `Auto-Scan paused by operator. Captured ${collected.length} chart frame(s) — you can resume or run the 10-Section analysis with the captured stack.`,
+          `Auto-Scan paused by operator. Captured ${collected.length} chart frame(s) for ${scanTargetSymbol} — you can resume or run the 10-Section analysis with the captured stack.`,
         );
         return;
       }
@@ -1156,12 +1367,12 @@ export function IctDexterView({
           total: TOP_DOWN_SEQUENCE.length,
           timeframe: '1M',
           phase: 'RUNNING_REPORT',
-          statusText: `All ${collected.length} charts loaded & scanned (Monthly -> 1M). Synthesizing 10-Section Master Standard Analysis...`,
+          statusText: `Verified ${scanTargetSymbol} chart & scanned ${collected.length} timeframes. Synthesizing 10-Section Master Standard Analysis...`,
         });
         await handleAnalyzeChartStack(collected);
       } else {
         setAiError(
-          'Live candle feeds could not be reached for Auto-Scan. Paste screenshots (Ctrl+V) or attach images to run the 10-Section analysis.',
+          `Could not capture verified OHLC bars for ${scanTargetSymbol} during Auto-Scan (rate-limit cooldown or offline). Wait ~60s and retry Sync 5M, or paste screenshots (Ctrl+V) from the loaded chart terminal to run the 10-Section analysis.`,
         );
       }
     } finally {
@@ -1209,7 +1420,9 @@ export function IctDexterView({
     try {
       const metricSummary = latestLiveSnap?.primary?.metrics
         ? `Primary ${latestLiveSnap.primary.tvSymbol} (${latestLiveSnap.primary.timeframe}): Close=${latestLiveSnap.primary.metrics.lastClose}, High=${latestLiveSnap.primary.metrics.rangeHigh}, Low=${latestLiveSnap.primary.metrics.rangeLow}, EQ50=${latestLiveSnap.primary.metrics.equilibrium50} (${latestLiveSnap.primary.metrics.zoneLabel}). ${latestLiveSnap.smtComparisonSummary}`
-        : undefined;
+        : latestLiveSnap?.primary?.liveQuote?.ok
+          ? `Primary ${latestLiveSnap.primary.tvSymbol} Live Quote: Bid=${latestLiveSnap.primary.liveQuote.bid}, Ask=${latestLiveSnap.primary.liveQuote.ask}, Mid=${latestLiveSnap.primary.liveQuote.mid}`
+          : undefined;
 
       const resp = await fetch('/api/ict/copilot-turn', {
         method: 'POST',
@@ -1225,6 +1438,7 @@ export function IctDexterView({
             ? { mimeType: activeFrame.mimeType, dataBase64: activeFrame.dataBase64 }
             : undefined,
           liveMetricsSummary: metricSummary,
+          appContextSummary: appContextSummary || undefined,
         }),
       });
       const data = await resp.json();
@@ -1263,6 +1477,63 @@ export function IctDexterView({
     e.preventDefault();
     void submitCopilotMessage(copilotInput);
   }
+
+  // Broadcast live ICT desk state & candles upward for Full-App & Chart Composite AI Visibility
+  useEffect(() => {
+    if (!onIctTelemetryChange) return;
+    const snapMatches =
+      Boolean(latestLiveSnap?.primary?.tvSymbol) &&
+      normalizeTradingViewSymbol(latestLiveSnap!.primary.tvSymbol) === normalizeTradingViewSymbol(tvSymbol);
+    const liveQuote = snapMatches ? latestLiveSnap?.primary?.liveQuote ?? null : null;
+    const lastPrice =
+      real5mCandles[real5mCandles.length - 1]?.close ??
+      (snapMatches ? latestLiveSnap?.primary?.metrics?.lastClose : null) ??
+      liveQuote?.mid ??
+      null;
+    const fvg =
+      analysis?.activeFvg ??
+      fiveMinDossier?.bullishFvgs?.slice(-1)[0] ??
+      fiveMinDossier?.bearishFvgs?.slice(-1)[0] ??
+      null;
+    const sd = analysis?.dexterlabSd ?? null;
+    onIctTelemetryChange({
+      symbol: normalizeTradingViewSymbol(tvSymbol),
+      correlatedSymbol: normalizeTradingViewSymbol(correlatedSmtSymbol),
+      timeframe: activeTvTf.slotName,
+      lastPrice,
+      liveQuoteMid: liveQuote?.mid ?? null,
+      chartLoaded:
+        Boolean(chartIframeLoadedInfo?.symbol === normalizeTradingViewSymbol(tvSymbol)) ||
+        (snapMatches && Boolean(latestLiveSnap?.primary?.ok)),
+      framesCaptured: frames.map((f) => f.timeframe),
+      fiveMinCandlesCount: real5mCandles.length,
+      fiveMinSource,
+      quantBias: analysis?.verdict ?? null,
+      quantScore: analysis?.confluenceScore ?? null,
+      fvgSummary: fvg ? `${fvg.direction} FVG [${fvg.low}..${fvg.high}] CE=${fvg.consequentEncroachment}` : null,
+      sdLevels: sd
+        ? { sd1: sd.sdNeg1_0, sd2: sd.sdNeg2_0, sd4: sd.sdNeg4_0 }
+        : null,
+      candles: real5mCandles,
+      dossier: fiveMinDossier,
+      analysis,
+      liveQuote,
+      reportExcerpt: aiReport ? aiReport.slice(0, 420) : null,
+    });
+  }, [
+    activeTvTf.slotName,
+    aiReport,
+    analysis,
+    chartIframeLoadedInfo,
+    correlatedSmtSymbol,
+    fiveMinDossier,
+    fiveMinSource,
+    frames,
+    latestLiveSnap,
+    onIctTelemetryChange,
+    real5mCandles,
+    tvSymbol,
+  ]);
 
   const capturedSet = useMemo(() => new Set(frames.map((f) => f.timeframe.toUpperCase())), [frames]);
 
@@ -2177,6 +2448,12 @@ export function IctDexterView({
               type="text"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleTvSymbolChange(symbol);
+                }
+              }}
               className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             />
           </div>
@@ -2286,6 +2563,13 @@ export function IctDexterView({
           precision={fiveMinPrecision}
           loading={fiveMinSyncLoading}
           themeMode={themeMode}
+          liveQuote={
+            latestLiveSnap?.primary?.tvSymbol &&
+            normalizeTradingViewSymbol(latestLiveSnap.primary.tvSymbol) === normalizeTradingViewSymbol(tvSymbol)
+              ? latestLiveSnap.primary.liveQuote ?? null
+              : null
+          }
+          feedError={fiveMinFeedError}
           onSyncReal5m={() => void syncReal5mOverlay(tvSymbol, correlatedSmtSymbol, true)}
         />
 

@@ -808,9 +808,52 @@ export function buildTradingViewEmbedUrl(params: {
   return `https://s.tradingview.com/widgetembed/?${qs.toString()}`;
 }
 
-export function buildWeltradeEmbedUrl(params?: { lang?: string }): string {
-  const lang = params?.lang ?? 'en';
-  return `https://weltradecharts.com/chart?lang=${encodeURIComponent(lang)}&hideFullScreen=0`;
+const WELTRADE_RESOLUTION_MAP: Record<string, string> = {
+  MONTHLY: '1M',
+  M: '1M',
+  '1MO': '1M',
+  WEEKLY: '1W',
+  W: '1W',
+  DAILY: '1D',
+  D: '1D',
+  '4H': '240',
+  '240': '240',
+  '1H': '60',
+  '60': '60',
+  '15M': '15',
+  '15': '15',
+  '5M': '5',
+  '5': '5',
+  '1M': '1',
+  '1': '1',
+  '30S': '1',
+};
+
+export function mapSlotToWeltradeInterval(slotOrInterval: string): string {
+  const key = slotOrInterval.trim().toUpperCase();
+  return WELTRADE_RESOLUTION_MAP[key] ?? '5';
+}
+
+export function buildWeltradeEmbedUrl(params?: {
+  symbol?: string;
+  interval?: string;
+  theme?: 'dark' | 'light';
+  lang?: string;
+}): string {
+  const qs = new URLSearchParams({
+    lang: params?.lang ?? 'en',
+  });
+  if (params?.theme) {
+    qs.set('theme', params.theme);
+  }
+  if (params?.symbol && params.symbol.trim()) {
+    qs.set('symbol', extractWeltradeCode(params.symbol));
+  }
+  if (params?.interval && params.interval.trim()) {
+    qs.set('interval', mapSlotToWeltradeInterval(params.interval));
+  }
+  qs.set('hideFullScreen', '0');
+  return `https://weltradecharts.com/chart?${qs.toString()}`;
 }
 
 export const TOP_DOWN_SEQUENCE = [

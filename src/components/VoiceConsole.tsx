@@ -1,8 +1,29 @@
 import { useState } from 'react';
-import { Ear, ExternalLink, Mic, MicOff, PhoneOff, ShieldCheck, Volume2 } from 'lucide-react';
+import {
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Ear,
+  ExternalLink,
+  Eye,
+  Mic,
+  MicOff,
+  PhoneOff,
+  ShieldCheck,
+  Volume2,
+} from 'lucide-react';
 import { JarvisVoiceName, VOICE_PROFILES, VoiceStatus, WakeWordStatus } from '../hooks/useJarvisVoice';
 import { Mark57AccentTheme } from '../lib/mark57Protocol';
 import { HoloVisualMode, Mark57HoloCanvas } from './Mark57HoloCanvas';
+
+export interface VisionInspectorSnapshot {
+  previewUrl: string | null;
+  mode: string;
+  capturedAt: string | null;
+  controlsCount: number;
+  realChartReady: boolean;
+  capturing: boolean;
+}
 
 interface VoiceConsoleProps {
   voiceStatus: VoiceStatus;
@@ -22,6 +43,13 @@ interface VoiceConsoleProps {
   voiceError: string | null;
   autoSpeakReplies: boolean;
   onToggleAutoSpeak: () => void;
+  visionStreamingEnabled?: boolean;
+  onToggleVisionStreaming?: () => void;
+  proactiveVideoEnabled?: boolean;
+  onToggleProactiveVideo?: () => void;
+  visionInspector?: VisionInspectorSnapshot;
+  lastUiActionNote?: string | null;
+  onVerifyVisionCapture?: () => void;
   onStartVoice: () => void;
   onStopVoice: () => void;
   accent: Mark57AccentTheme;
@@ -45,11 +73,19 @@ export function VoiceConsole({
   voiceError,
   autoSpeakReplies,
   onToggleAutoSpeak,
+  visionStreamingEnabled = true,
+  onToggleVisionStreaming,
+  proactiveVideoEnabled = false,
+  onToggleProactiveVideo,
+  visionInspector,
+  lastUiActionNote,
+  onVerifyVisionCapture,
   onStartVoice,
   onStopVoice,
   accent,
 }: VoiceConsoleProps) {
   const [holoMode, setHoloMode] = useState<HoloVisualMode>('merged');
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const isLive = voiceStatus === 'live';
   const isConnecting = voiceStatus === 'connecting';
 
@@ -58,9 +94,9 @@ export function VoiceConsole({
       data-testid="voice-console"
       className="ac-surface rounded-2xl p-4 sm:p-5 space-y-4"
     >
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-          <div className="rounded-xl bg-[#0B100E] p-1 border border-white/[0.10] shrink-0">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-4 min-w-0">
+          <div className="rounded-xl bg-[#0B100E] p-1 border border-white/[0.10] shrink-0 self-start sm:self-auto">
             <Mark57HoloCanvas
               mode={holoMode}
               accent={accent}
@@ -71,7 +107,7 @@ export function VoiceConsole({
             />
           </div>
 
-          <div className="space-y-2">
+          <div className="space-y-2 min-w-0">
             <div>
               <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
                 JARVIS Mark-LVII Live Voice &amp; Holo Core
@@ -91,11 +127,11 @@ export function VoiceConsole({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
               <div
                 role="group"
                 aria-label="Hologram visual mode"
-                className="ac-segmented inline-flex items-center gap-0.5"
+                className="ac-segmented inline-flex flex-wrap items-center gap-0.5 max-w-full"
               >
                 {(['merged', 'reactor', 'avatar'] as const).map((modeOpt) => (
                   <button
@@ -162,6 +198,46 @@ export function VoiceConsole({
             Auto-Speak
           </label>
 
+          {onToggleVisionStreaming && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-2 rounded-lg ac-surface-muted cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={visionStreamingEnabled}
+                onChange={onToggleVisionStreaming}
+              />
+              <Eye
+                className={`w-3.5 h-3.5 ${visionStreamingEnabled ? 'text-[#5DBE8A]' : 'text-[#646D67]'}`}
+                aria-hidden="true"
+              />
+              HUD Vision
+            </label>
+          )}
+
+          {onToggleProactiveVideo && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-2 rounded-lg ac-surface-muted cursor-pointer whitespace-nowrap">
+              <input
+                type="checkbox"
+                checked={proactiveVideoEnabled}
+                disabled={isLive || isConnecting}
+                onChange={onToggleProactiveVideo}
+              />
+              Proactive Vision
+            </label>
+          )}
+
+          {onVerifyVisionCapture && (
+            <button
+              type="button"
+              data-testid="toggle-vision-inspector-btn"
+              onClick={() => setInspectorOpen((v) => !v)}
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-medium cursor-pointer whitespace-nowrap"
+            >
+              <Eye className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              Vision Inspector
+              {inspectorOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+          )}
+
           {isLive && (
             <button
               type="button"
@@ -194,6 +270,59 @@ export function VoiceConsole({
           )}
         </div>
       </div>
+
+      {inspectorOpen && onVerifyVisionCapture && (
+        <div
+          data-testid="vision-grounding-inspector"
+          data-vision-ignore="true"
+          className="p-3.5 rounded-xl ac-surface-muted border border-black/[0.08] dark:border-white/[0.08] space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
+              Mode:{' '}
+              <span className="text-[#161B18] dark:text-[#E8ECE9] font-semibold">
+                {visionInspector?.mode ?? 'standby'}
+              </span>{' '}
+              · Controls indexed:{' '}
+              <span className="text-[#161B18] dark:text-[#E8ECE9] tabular-nums">
+                {visionInspector?.controlsCount ?? 0}
+              </span>
+              {visionInspector?.capturedAt ? ` · Captured ${visionInspector.capturedAt}` : ''}
+            </div>
+            <button
+              type="button"
+              data-testid="verify-vision-capture-btn"
+              disabled={visionInspector?.capturing}
+              onClick={onVerifyVisionCapture}
+              className="ac-primary-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50 cursor-pointer whitespace-nowrap"
+            >
+              <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+              {visionInspector?.capturing ? 'Capturing Live DOM...' : 'Capture Live DOM Frame'}
+            </button>
+          </div>
+
+          {lastUiActionNote && (
+            <div className="text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
+              Last UI Action: {lastUiActionNote}
+            </div>
+          )}
+
+          {visionInspector?.previewUrl ? (
+            <div className="rounded-lg overflow-hidden border border-black/10 dark:border-white/10 bg-[#070b12]">
+              <img
+                src={visionInspector.previewUrl}
+                alt="Live HUD screenshot composite streamed to JARVIS"
+                referrerPolicy="no-referrer"
+                className="w-full max-h-64 object-contain mx-auto"
+              />
+            </div>
+          ) : (
+            <div className="text-xs font-mono text-[#646D67] dark:text-[#8E9892] py-4 text-center">
+              Click Capture Live DOM Frame to preview the exact image stream JARVIS receives.
+            </div>
+          )}
+        </div>
+      )}
 
       {(liveInputTranscript || liveOutputTranscript) && (
         <div className="p-3 rounded-xl ac-surface-muted space-y-1.5 text-xs font-mono">

@@ -30,6 +30,7 @@ import { ThemeMode } from './types';
 
 export interface CapturedChartFrame {
   timeframe: string;
+  symbol?: string;
   mimeType: string;
   dataBase64: string;
   previewUrl: string;
@@ -150,8 +151,13 @@ export function TradingViewChartPanel({
 
   useEffect(() => {
     setTickerInput(symbol);
+    setLastSnapshot(null);
+    setVisionStatusNote(null);
+    setVisionWarning(null);
     if (isWeltradeSymbol(symbol)) {
       setChartSource('weltrade');
+    } else if (symbol.includes(':')) {
+      setChartSource('tradingview');
     }
   }, [symbol]);
 
@@ -203,7 +209,12 @@ export function TradingViewChartPanel({
 
   const primaryEmbedUrl = useMemo(() => {
     if (isWeltradeActive) {
-      const base = buildWeltradeEmbedUrl({ lang: 'en' });
+      const base = buildWeltradeEmbedUrl({
+        symbol: normalizedSymbol,
+        interval: activeTf.slotName,
+        theme: themeMode,
+        lang: 'en',
+      });
       return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
     }
     const base = buildTradingViewEmbedUrl({
@@ -214,11 +225,16 @@ export function TradingViewChartPanel({
       hideSideToolbar: false,
     });
     return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
-  }, [isWeltradeActive, symbol, activeTf.tvInterval, themeMode, reloadNonce]);
+  }, [isWeltradeActive, normalizedSymbol, symbol, activeTf.slotName, activeTf.tvInterval, themeMode, reloadNonce]);
 
   const smtEmbedUrl = useMemo(() => {
     if (isWeltradeSymbol(correlatedSymbol)) {
-      const base = buildWeltradeEmbedUrl({ lang: 'en' });
+      const base = buildWeltradeEmbedUrl({
+        symbol: correlatedSymbol,
+        interval: activeTf.slotName,
+        theme: themeMode,
+        lang: 'en',
+      });
       return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
     }
     const base = buildTradingViewEmbedUrl({
@@ -229,7 +245,7 @@ export function TradingViewChartPanel({
       hideSideToolbar: true,
     });
     return reloadNonce > 0 ? `${base}&_r=${reloadNonce}` : base;
-  }, [correlatedSymbol, activeTf.tvInterval, themeMode, reloadNonce]);
+  }, [correlatedSymbol, activeTf.slotName, activeTf.tvInterval, themeMode, reloadNonce]);
 
   useEffect(() => {
     setPrimaryChartLoading(true);
@@ -288,17 +304,50 @@ export function TradingViewChartPanel({
       setFeedCapturing(true);
       setVisionWarning(null);
       try {
+        const canonicalSym = normalizeTradingViewSymbol(symbol);
         const qs = new URLSearchParams({
-          symbol: normalizeTradingViewSymbol(symbol),
+          symbol: canonicalSym,
           tf: targetTfSlot,
           correlated: normalizeTradingViewSymbol(correlatedSymbol),
         });
-        const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
+        const chartPixelQs = new URLSearchParams({
+          symbol: canonicalSym,
+          tf: targetTfSlot,
+          theme: themeMode,
+        });
+
+        const [resp, pixelResp] = await Promise.all([
+          fetch(`/api/ict/live-candles?${qs.toString()}`),
+          fetch(`/api/vision/chart-capture?${chartPixelQs.toString()}`).catch(() => null),
+        ]);
         const snap = (await resp.json()) as LiveMtfPairResponse;
         setLastSnapshot(snap);
         onFeedSnapshotUpdated?.(snap);
 
+        const pixelCapture =
+          pixelResp && pixelResp.ok
+            ? ((await pixelResp.json().catch(() => null)) as {
+                ok?: boolean;
+                mimeType?: string;
+                dataBase64?: string;
+                previewUrl?: string;
+              } | null)
+            : null;
+
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
+          if (pixelCapture?.ok && pixelCapture.dataBase64 && pixelCapture.previewUrl) {
+            onFrameCaptured({
+              timeframe: targetTfSlot,
+              symbol: canonicalSym,
+              mimeType: pixelCapture.mimeType ?? 'image/png',
+              dataBase64: pixelCapture.dataBase64,
+              previewUrl: pixelCapture.previewUrl,
+              capturedAtNy: snap.nyTime || nyTime,
+              source: 'screen_capture',
+            });
+            setVisionStatusNote(`Captured real rendered chart pixels for ${canonicalSym} (${targetTfSlot}).`);
+            return true;
+          }
           setVisionWarning(
             snap.primary?.error ??
               `Live candle feed unavailable for ${symbol} (${targetTfSlot}). Paste a chart snapshot (Ctrl+V) or attach an image.`,
@@ -307,15 +356,33 @@ export function TradingViewChartPanel({
         }
 
         const rendered = renderLiveFeedChartImage(snap, showSmtChart || Boolean(snap.correlated?.ok));
-        if (!rendered) return false;
+        const chosenImage =
+          pixelCapture?.ok && pixelCapture.dataBase64 && pixelCapture.previewUrl
+            ? {
+                mimeType: pixelCapture.mimeType ?? 'image/png',
+                dataBase64: pixelCapture.dataBase64,
+                previewUrl: pixelCapture.previewUrl,
+                source: 'screen_capture' as const,
+              }
+            : rendered
+              ? {
+                  mimeType: rendered.mimeType,
+                  dataBase64: rendered.dataBase64,
+                  previewUrl: rendered.previewUrl,
+                  source: 'live_feed' as const,
+                }
+              : null;
+
+        if (!chosenImage) return false;
 
         onFrameCaptured({
           timeframe: targetTfSlot,
-          mimeType: rendered.mimeType,
-          dataBase64: rendered.dataBase64,
-          previewUrl: rendered.previewUrl,
+          symbol: normalizeTradingViewSymbol(snap.primary.tvSymbol),
+          mimeType: chosenImage.mimeType,
+          dataBase64: chosenImage.dataBase64,
+          previewUrl: chosenImage.previewUrl,
           capturedAtNy: snap.nyTime || nyTime,
-          source: 'live_feed',
+          source: chosenImage.source,
         });
 
         const metrics = snap.primary.metrics;
@@ -330,7 +397,7 @@ export function TradingViewChartPanel({
           : '';
 
         if (voiceStatus === 'live' && onSendLiveVisionFrame) {
-          onSendLiveVisionFrame(rendered.dataBase64, rendered.mimeType, {
+          onSendLiveVisionFrame(chosenImage.dataBase64, chosenImage.mimeType, {
             contextNote: `[Live Chart Vision | ${snap.primary.tvSymbol} | TF=${targetTfSlot} | NY=${snap.nyTime} (${snap.killzone}) | ${metricLine} ${sweepLine} ${fvgLine} | ${snap.smtComparisonSummary}]${
               announceToVoice
                 ? ' Analyze this timeframe for our top-down walkthrough. Only finalize entry execution once we reach 1M.'
@@ -341,7 +408,9 @@ export function TradingViewChartPanel({
         }
 
         setVisionStatusNote(
-          `JARVIS read ${snap.primary.tvSymbol} (${targetTfSlot}) via live ${snap.primary.source.toUpperCase()} feed${
+          `JARVIS inspected ${snap.primary.tvSymbol} (${targetTfSlot}) via ${
+            chosenImage.source === 'screen_capture' ? 'Real Chart Pixels + ' : ''
+          }${snap.primary.source.toUpperCase()} feed${
             metrics ? ` · Last ${metrics.lastClose} (${metrics.zoneLabel})` : ''
           }${voiceStatus === 'live' ? ' & streamed to Voice' : ''}.`,
         );
@@ -363,6 +432,7 @@ export function TradingViewChartPanel({
       onSendLiveVisionFrame,
       showSmtChart,
       symbol,
+      themeMode,
       voiceStatus,
     ],
   );
@@ -413,6 +483,7 @@ export function TradingViewChartPanel({
 
       onFrameCaptured({
         timeframe: tfSlot,
+        symbol: normalizedSymbol,
         mimeType: 'image/jpeg',
         dataBase64,
         previewUrl: dataUrl,
@@ -503,6 +574,7 @@ export function TradingViewChartPanel({
             const mimeType = item.type || 'image/png';
             onFrameCaptured({
               timeframe: activeTf.slotName,
+              symbol: normalizedSymbol,
               mimeType,
               dataBase64,
               previewUrl: dataUrl,
@@ -511,7 +583,7 @@ export function TradingViewChartPanel({
             });
             if (voiceStatus === 'live' && onSendLiveVisionFrame) {
               onSendLiveVisionFrame(dataBase64, mimeType, {
-                contextNote: `[Pasted Chart Snapshot | Primary=${symbol} | Timeframe=${activeTf.slotName} | NY=${nyTime}]`,
+                contextNote: `[Pasted Chart Snapshot | Primary=${normalizedSymbol} | Timeframe=${activeTf.slotName} | NY=${nyTime}]`,
                 announce: false,
               });
             }
@@ -525,7 +597,7 @@ export function TradingViewChartPanel({
 
     window.addEventListener('paste', handleWindowPaste);
     return () => window.removeEventListener('paste', handleWindowPaste);
-  }, [activeTf.slotName, nyTime, onFrameCaptured, onSendLiveVisionFrame, symbol, voiceStatus]);
+  }, [activeTf.slotName, normalizedSymbol, nyTime, onFrameCaptured, onSendLiveVisionFrame, voiceStatus]);
 
   async function handleClipboardButtonPaste() {
     setVisionWarning(null);
@@ -546,6 +618,7 @@ export function TradingViewChartPanel({
             const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
             onFrameCaptured({
               timeframe: activeTf.slotName,
+              symbol: normalizedSymbol,
               mimeType: imgType,
               dataBase64,
               previewUrl: dataUrl,
@@ -939,19 +1012,35 @@ export function TradingViewChartPanel({
         </div>
       </div>
 
-      {/* Weltrade active banner clarifying live OHLC sync */}
+      {/* Weltrade active banner clarifying live OHLC + WS spot quote sync */}
       {isWeltradeActive && (
         <div
           data-testid="weltrade-sync-banner"
           className="px-4 py-1.5 bg-emerald-500/10 border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#2A8556] dark:text-[#5DBE8A]"
         >
           <span>
-            WELTRADE CHARTS ACTIVE · Live SyntX/CFD feed synced for{' '}
+            WELTRADE CHARTS ACTIVE · Symbol{' '}
             <strong className="text-[#161B18] dark:text-[#E8ECE9]">{extractWeltradeCode(normalizedSymbol)}</strong> (
-            {activeTf.slotName}) — full ICT 2022 + DexterLab + 10-Section + 9.5 IPDA analysis enabled.
+            {activeTf.slotName})
+            {activeSnap?.primary?.liveQuote?.ok &&
+            normalizeTradingViewSymbol(activeSnap.primary.liveQuote.tvSymbol) === normalizedSymbol
+              ? ` · Live WS Spot: ${activeSnap.primary.liveQuote.mid} (Bid ${activeSnap.primary.liveQuote.bid} / Ask ${activeSnap.primary.liveQuote.ask})`
+              : ''}
           </span>
-          <span className="text-[#646D67] dark:text-[#8E9892]">
-            Select ticker inside chart toolbar or use presets above.
+          <span
+            data-testid="chart-verified-badge"
+            className="text-[#646D67] dark:text-[#8E9892]"
+          >
+            {primaryChartLoading ? 'Loading Weltrade iframe...' : `Chart Loaded: ${extractWeltradeCode(normalizedSymbol)} (${activeTf.slotName})`}
+          </span>
+        </div>
+      )}
+
+      {!isWeltradeActive && (
+        <div className="px-4 py-1 bg-[#F0F3F1]/60 dark:bg-[#0D1310] border-b border-black/[0.06] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
+          <span>Terminal: {normalizedSymbol} ({activeTf.slotName})</span>
+          <span data-testid="chart-verified-badge">
+            {primaryChartLoading ? 'Loading TradingView iframe...' : `Chart Loaded: ${normalizedSymbol} (${activeTf.slotName})`}
           </span>
         </div>
       )}
@@ -1003,7 +1092,11 @@ export function TradingViewChartPanel({
             </div>
           )}
           <iframe
-            key={isWeltradeActive ? 'weltrade-frame' : 'tradingview-frame'}
+            key={
+              isWeltradeActive
+                ? `weltrade-${extractWeltradeCode(normalizedSymbol)}-${activeTf.tvInterval}-${themeMode}`
+                : 'tradingview-frame'
+            }
             ref={primaryIframeRef}
             title={`${isWeltradeActive ? 'Weltrade' : 'TradingView'} Chart — ${normalizedSymbol} (${activeTf.slotName})`}
             data-testid={isWeltradeActive ? 'weltrade-primary-iframe' : 'tradingview-primary-iframe'}
@@ -1042,6 +1135,11 @@ export function TradingViewChartPanel({
               </div>
             )}
             <iframe
+              key={
+                isWeltradeSymbol(correlatedSymbol)
+                  ? `weltrade-smt-${extractWeltradeCode(correlatedSymbol)}-${activeTf.tvInterval}-${themeMode}`
+                  : 'tradingview-smt-frame'
+              }
               title={`SMT Chart — ${normalizeTradingViewSymbol(correlatedSymbol)} (${activeTf.slotName})`}
               data-testid="tradingview-smt-iframe"
               src={smtEmbedUrl}
@@ -1054,7 +1152,7 @@ export function TradingViewChartPanel({
       </div>
 
       {/* Live Feed Telemetry & IPDA Status Strip */}
-      {(visionStatusNote || visionWarning || activeSnap?.primary?.metrics || activeSnap?.ipdaTime) && (
+      {(visionStatusNote || visionWarning || activeSnap?.primary?.metrics || activeSnap?.primary?.liveQuote || activeSnap?.ipdaTime) && (
         <div className="px-4 py-2.5 bg-[#F0F3F1]/80 dark:bg-[#101613] border-t border-black/[0.08] dark:border-white/[0.08] text-xs font-mono flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
             {visionWarning && <div className="text-amber-700 dark:text-amber-300">{visionWarning}</div>}
@@ -1072,13 +1170,20 @@ export function TradingViewChartPanel({
                 20D: <span className="text-amber-700 dark:text-amber-300">{activeSnap.ipdaLookback.activeZone}</span>
               </span>
             )}
-            {activeSnap?.primary?.metrics && (
+            {activeSnap?.primary?.metrics ? (
               <span>
                 EQ50: <span className="text-[#2A8556] dark:text-[#5DBE8A]">{activeSnap.primary.metrics.equilibrium50}</span> · High:{' '}
                 <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.metrics.rangeHigh}</span> · Low:{' '}
                 <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.metrics.rangeLow}</span>
               </span>
-            )}
+            ) : activeSnap?.primary?.liveQuote?.ok &&
+              normalizeTradingViewSymbol(activeSnap.primary.liveQuote.tvSymbol) === normalizedSymbol ? (
+              <span>
+                Spot Mid: <span className="text-[#2A8556] dark:text-[#5DBE8A]">{activeSnap.primary.liveQuote.mid}</span> · Bid:{' '}
+                <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.liveQuote.bid}</span> · Ask:{' '}
+                <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.liveQuote.ask}</span>
+              </span>
+            ) : null}
           </div>
         </div>
       )}

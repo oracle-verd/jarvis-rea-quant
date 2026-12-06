@@ -20,11 +20,17 @@ import {
 } from './server/store.ts';
 import {
   analyzeChartStackWithGemini,
+  repairChartReportPricesWithGemini,
   runCommandWithGemini,
   runIctCopilotTurnWithGemini,
   synthesizeReaReportWithGemini,
   synthesizeSpeechWithGemini,
 } from './server/geminiService.ts';
+import {
+  auditReportPriceIntegrity,
+  computeVerifiedPriceEnvelope,
+  filterFramesForSymbol,
+} from './src/lib/priceIntegrity.ts';
 import {
   deleteAssetAnalysis,
   formatAssetDossierForPrompt,
@@ -52,6 +58,8 @@ import {
   runDayTraderNewsCli,
   runPythonBudgetAndRiskCheck,
 } from './server/dayTraderBridge.ts';
+import { captureRealChartPixels } from './server/chartComputerUse.ts';
+import { runSandboxedPython } from './server/pythonInterpreter.ts';
 import { parseMasterAnalysisLevels } from './src/lib/ipdaEngine.ts';
 import {
   forgetMemoryFact,
@@ -408,6 +416,7 @@ async function startServer() {
           maxRiskPct: state.maxRiskPct,
           artifacts: artifacts.map((a) => a.name),
           tradeCount: activeWs.trades.length,
+          appContextSummary: req.body?.appContextSummary ? String(req.body.appContextSummary) : undefined,
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Failed to reach Gemini API.';
@@ -742,8 +751,8 @@ async function startServer() {
 
   app.post('/api/ict/analyze-charts', async (req, res) => {
     try {
-      const frames = req.body?.frames;
-      if (!Array.isArray(frames) || frames.length === 0) {
+      const rawFrames = req.body?.frames;
+      if (!Array.isArray(rawFrames) || rawFrames.length === 0) {
         res.status(400).json({
           ok: false,
           error: 'Capture or upload at least one chart image (Monthly -> 1M) before running multimodal analysis.',
@@ -751,13 +760,53 @@ async function startServer() {
         return;
       }
       const ny = getNyKillzoneStatus();
-      const symbol = String(req.body?.symbol ?? 'CME_MINI:NQ1!');
+      const symbol = String(req.body?.symbol ?? 'CAPITALCOM:US100');
       const correlatedSymbol = req.body?.correlatedSymbol ? String(req.body.correlatedSymbol) : undefined;
       const tradingViewInterval = req.body?.tradingViewInterval ? String(req.body.tradingViewInterval) : '5M';
       const accountBudgetUsd = Number(req.body?.accountBudgetUsd ?? 5000);
 
+      const { matching: frames, rejectedCount } = filterFramesForSymbol(rawFrames, symbol);
+      if (frames.length === 0) {
+        res.status(422).json({
+          ok: false,
+          error: `Rejected ${rejectedCount} frame(s) belonging to another symbol. Capture or upload chart frames strictly for ${symbol}.`,
+        });
+        return;
+      }
+
       const fullMtf = await fetchFull8TfTelemetrySnapshot(symbol, correlatedSymbol).catch(() => null);
       const liveSnap = await fetchLiveMtfPairSnapshot(symbol, tradingViewInterval, correlatedSymbol).catch(() => null);
+      const envelope = computeVerifiedPriceEnvelope({
+        symbol,
+        precision: fullMtf?.precision ?? liveSnap?.primary?.precision ?? 2,
+        feeds: [
+          ...Object.values(fullMtf?.feedsByTf ?? {}),
+          ...(liveSnap?.primary ? [liveSnap.primary] : []),
+        ],
+        liveQuote: fullMtf?.liveQuote ?? liveSnap?.primary?.liveQuote ?? null,
+      });
+
+      const hasManualScreenshots = frames.some(
+        (f: { source?: string; dataBase64?: string }) =>
+          f?.source !== 'live_feed' && typeof f?.dataBase64 === 'string' && f.dataBase64.length > 0,
+      );
+
+      if (!envelope && !hasManualScreenshots) {
+        res.status(422).json({
+          ok: false,
+          error: `Live OHLC bars and real-time quote for ${symbol} could not be verified loaded yet (upstream feed unavailable/cooldown). Wait briefly and click Sync 5M, or paste/attach verified screenshots of ${symbol}.`,
+        });
+        return;
+      }
+
+      const verifiedPriceEnvelopeSummary = envelope
+        ? [
+            `Verified Asset: ${envelope.symbol} (${envelope.quoteSource})`,
+            `Verified Price Bounds: Low=${envelope.minLow.toFixed(envelope.precision)} | High=${envelope.maxHigh.toFixed(envelope.precision)} | Latest Price=${envelope.lastClose.toFixed(envelope.precision)}`,
+            `Verified Timeframes: ${envelope.verifiedTimeframes.join(', ')}`,
+          ].join('\n')
+        : undefined;
+
       const assetDossierContext = formatAssetDossierForPrompt(symbol);
       const ipdaTimeSummary = (fullMtf?.ipdaTime ?? liveSnap?.ipdaTime)
         ? formatIpdaTimeSummary((fullMtf?.ipdaTime ?? liveSnap?.ipdaTime)!)
@@ -789,13 +838,33 @@ async function startServer() {
         }).promptDigest;
       }
 
-      const analysis = await analyzeChartStackWithGemini({
+      const realRenderedChart = await captureRealChartPixels({
+        symbol,
+        timeframe: tradingViewInterval,
+        theme: 'dark',
+      }).catch(() => null);
+
+      const enrichedFrames =
+        realRenderedChart?.ok && realRenderedChart.dataBase64
+          ? [
+              {
+                timeframe: `${tradingViewInterval} (REAL TERMINAL PIXELS)`,
+                symbol,
+                mimeType: realRenderedChart.mimeType,
+                dataBase64: realRenderedChart.dataBase64,
+                capturedAtNy: ny.nyTime,
+              },
+              ...frames,
+            ]
+          : frames;
+
+      let analysis = await analyzeChartStackWithGemini({
         symbol,
         correlatedSymbol,
         tradingViewInterval,
         nyTime: ny.nyTime,
         killzone: ny.killzone,
-        frames,
+        frames: enrichedFrames,
         anchorHigh: req.body?.anchorHigh !== undefined && req.body?.anchorHigh !== '' ? Number(req.body.anchorHigh) : undefined,
         anchorLow: req.body?.anchorLow !== undefined && req.body?.anchorLow !== '' ? Number(req.body.anchorLow) : undefined,
         notes: req.body?.notes ? String(req.body.notes) : undefined,
@@ -805,14 +874,41 @@ async function startServer() {
         ipdaLookbackSummary,
         fullMtfTelemetrySummary: fullMtf?.summaryText,
         dayTraderRiskSummary: dayTraderPrecheckPrompt,
+        verifiedPriceEnvelopeSummary,
+        appContextSummary: req.body?.appContextSummary ? String(req.body.appContextSummary) : undefined,
       });
+
+      if (envelope) {
+        let integrity = auditReportPriceIntegrity({ reportText: analysis, envelope });
+        if (!integrity.ok) {
+          analysis = await repairChartReportPricesWithGemini({
+            symbol,
+            draftReport: analysis,
+            suspiciousPrices: integrity.suspiciousPrices,
+            verifiedPriceEnvelopeSummary: verifiedPriceEnvelopeSummary!,
+            fullMtfTelemetrySummary: fullMtf?.summaryText,
+          });
+          integrity = auditReportPriceIntegrity({ reportText: analysis, envelope });
+          if (!integrity.ok) {
+            res.status(422).json({
+              ok: false,
+              error: integrity.reason ?? `Price integrity guard blocked corrupted levels for ${symbol}.`,
+            });
+            return;
+          }
+        }
+      }
 
       const recorded = recordAssetAnalysis({
         symbol,
         sourceKind: '10_SECTION_MASTER',
         timeframesCaptured: frames.map((f: { timeframe?: string }) => String(f.timeframe ?? 'Chart')),
         rawAnalysis: analysis,
-        lastKnownPrice: liveSnap?.primary?.metrics?.lastClose ?? fullMtf?.simulationCandles.slice(-1)[0]?.close ?? null,
+        lastKnownPrice:
+          liveSnap?.primary?.metrics?.lastClose ??
+          fullMtf?.simulationCandles.slice(-1)[0]?.close ??
+          envelope?.lastClose ??
+          null,
         fallbackEquilibrium:
           fullMtf?.ipdaLookback?.activeEquilibrium50 ??
           liveSnap?.ipdaLookback?.activeEquilibrium50 ??
@@ -1017,6 +1113,7 @@ async function startServer() {
         ipdaTimeSummary,
         ipdaLookbackSummary,
         fullMtfTelemetrySummary: activeDossierLine,
+        appContextSummary: req.body?.appContextSummary ? String(req.body.appContextSummary) : undefined,
       });
 
       appendCommand('USER', `[ICT Co-Pilot ${symbol} ${activeTimeframe}] ${userMessage}`);
@@ -1591,6 +1688,68 @@ async function startServer() {
       ...result,
       telegram: getPublicTelegramStatus(),
     });
+  });
+
+  // Real Chart Computer-Use Pixel Observer (Weltrade / TradingView cross-origin screenshot)
+  app.get('/api/vision/chart-capture', async (req, res) => {
+    try {
+      const symbol = String(req.query.symbol ?? 'CAPITALCOM:US100');
+      const timeframe = String(req.query.tf ?? '5M');
+      const theme = String(req.query.theme ?? 'dark') === 'light' ? 'light' : 'dark';
+      const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+      const captured = await captureRealChartPixels({
+        symbol,
+        timeframe,
+        theme,
+        forceRefresh,
+      });
+      res.status(captured.ok ? 200 : 502).json(captured);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Chart pixel capture failed.',
+      });
+    }
+  });
+
+  app.post('/api/vision/chart-capture', async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? 'CAPITALCOM:US100');
+      const timeframe = String(req.body?.timeframe ?? '5M');
+      const theme = String(req.body?.theme ?? 'dark') === 'light' ? 'light' : 'dark';
+      const forceRefresh = Boolean(req.body?.forceRefresh);
+      const captured = await captureRealChartPixels({
+        symbol,
+        timeframe,
+        theme,
+        forceRefresh,
+      });
+      res.status(captured.ok ? 200 : 502).json(captured);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Chart pixel capture failed.',
+      });
+    }
+  });
+
+  // Sandboxed OpenInterpreter Quantitative Python Runner
+  app.post('/api/interpreter/run', async (req, res) => {
+    try {
+      const code = String(req.body?.code ?? '');
+      const rawCtx = req.body?.contextData ?? req.body?.context;
+      const contextData =
+        rawCtx && typeof rawCtx === 'object' && !Array.isArray(rawCtx)
+          ? (rawCtx as Record<string, unknown>)
+          : undefined;
+      const result = await runSandboxedPython({ code, contextData });
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Python interpreter failed.',
+      });
+    }
   });
 
   // Voice Text-to-Speech (on-demand reply narration)

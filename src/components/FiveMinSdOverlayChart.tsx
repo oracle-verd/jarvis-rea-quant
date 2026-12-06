@@ -4,6 +4,7 @@ import {
   buildTradingViewEmbedUrl,
   buildWeltradeEmbedUrl,
   type Candle,
+  extractWeltradeCode,
   type IctSetupAnalysis,
   isWeltradeSymbol,
   type TimeframeIctDossier,
@@ -22,6 +23,15 @@ interface FiveMinSdOverlayChartProps {
   precision: number;
   loading?: boolean;
   themeMode?: ThemeMode;
+  liveQuote?: {
+    ok?: boolean;
+    mid?: number;
+    bid?: number;
+    ask?: number;
+    change24hPct?: number | null;
+    source?: string;
+  } | null;
+  feedError?: string | null;
   onSyncReal5m?: () => void;
 }
 
@@ -36,6 +46,8 @@ export function FiveMinSdOverlayChart({
   precision,
   loading = false,
   themeMode = 'dark',
+  liveQuote = null,
+  feedError = null,
   onSyncReal5m,
 }: FiveMinSdOverlayChartProps) {
   const [viewMode, setViewMode] = useState<'candles' | 'terminal'>('candles');
@@ -67,7 +79,12 @@ export function FiveMinSdOverlayChart({
 
   const terminal5mUrl = useMemo(() => {
     if (isWeltradeSymbol(symbol)) {
-      return buildWeltradeEmbedUrl({ lang: 'en' });
+      return buildWeltradeEmbedUrl({
+        symbol,
+        interval: '5',
+        theme: themeMode,
+        lang: 'en',
+      });
     }
     return buildTradingViewEmbedUrl({
       symbol,
@@ -125,9 +142,15 @@ export function FiveMinSdOverlayChart({
 
   const hoverPrice = hoverY !== null ? geom.priceOfY(hoverY) : null;
   const sourceLabel =
-    source === 'sample'
-      ? 'QUANT SAMPLE'
-      : `LIVE 5M · ${source.toUpperCase()}`;
+    candles.length === 0
+      ? liveQuote?.ok
+        ? 'LIVE WS QUOTE'
+        : loading
+          ? 'SYNCING...'
+          : 'AWAITING 5M BARS'
+      : source === 'sample'
+        ? 'QUANT SAMPLE'
+        : `LIVE 5M · ${source.toUpperCase()}`;
 
   return (
     <section
@@ -207,11 +230,57 @@ export function FiveMinSdOverlayChart({
       {viewMode === 'terminal' ? (
         <div className="rounded-xl overflow-hidden border border-black/15 dark:border-white/10 bg-[#070b12]">
           <iframe
+            key={
+              isWeltradeSymbol(symbol)
+                ? `wt-5m-${extractWeltradeCode(symbol)}-${themeMode}`
+                : `tv-5m-${symbol}-${themeMode}`
+            }
             title={`${shortSymbol} Live 5M Terminal`}
             src={terminal5mUrl}
             className="w-full h-[360px] border-0"
             allowFullScreen
           />
+        </div>
+      ) : candles.length === 0 ? (
+        <div
+          data-testid="five-min-empty-state"
+          className="rounded-xl bg-[#070b12] border border-black/15 dark:border-white/10 p-6 min-h-[260px] flex flex-col items-center justify-center text-center space-y-3"
+        >
+          <div className="text-xs font-mono text-sky-300 uppercase tracking-wider">
+            {shortSymbol} ({timeframe}) {loading ? 'Syncing Real 5M Data...' : 'Awaiting Real 5M OHLC Bars'}
+          </div>
+          {liveQuote?.ok && typeof liveQuote.mid === 'number' && (
+            <div className="px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-xs font-mono text-emerald-300 tabular-nums">
+              Verified Live Spot: {liveQuote.mid.toFixed(precision)}
+              {typeof liveQuote.bid === 'number' && typeof liveQuote.ask === 'number'
+                ? ` · Bid ${liveQuote.bid.toFixed(precision)} / Ask ${liveQuote.ask.toFixed(precision)}`
+                : ''}
+            </div>
+          )}
+          <p className="text-[11px] font-mono text-slate-400 max-w-lg leading-relaxed">
+            {feedError
+              ? feedError
+              : `Stale prices from previous assets are cleared automatically on switch. Click "Sync 5M" or switch to Live Terminal 5M to view ${shortSymbol} candles.`}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            {onSyncReal5m && (
+              <button
+                type="button"
+                disabled={loading}
+                onClick={onSyncReal5m}
+                className="ac-glass-btn px-3 py-1.5 rounded-xl text-xs font-mono cursor-pointer disabled:opacity-50"
+              >
+                {loading ? 'Syncing...' : 'Retry Sync 5M'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setViewMode('terminal')}
+              className="ac-primary-btn px-3 py-1.5 rounded-xl text-xs font-mono cursor-pointer"
+            >
+              Open Live Terminal 5M
+            </button>
+          </div>
         </div>
       ) : (
         <div className="rounded-xl bg-[#070b12] border border-black/15 dark:border-white/10 p-2.5 space-y-2">

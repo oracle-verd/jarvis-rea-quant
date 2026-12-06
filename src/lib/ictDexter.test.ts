@@ -5,6 +5,7 @@ import {
   analyzeFullTimeframeStructure,
   analyzeIct2022Setup,
   buildTradingViewEmbedUrl,
+  buildWeltradeEmbedUrl,
   calculateDexterLabProjections,
   type Candle,
   computeMarketSnapshotMetrics,
@@ -20,6 +21,7 @@ import {
   getCorrelatedSmtSymbol,
   getNextTopDownTimeframe,
   isTopDownExecutionReady,
+  mapSlotToWeltradeInterval,
   mapTvSymbolToBinanceTicker,
   mapTvSymbolToYahooTicker,
   normalizeTradingViewSymbol,
@@ -207,7 +209,23 @@ test('Weltrade SyntX helpers preserve case-sensitive codes and derive inverse SM
   assert.equal(normalizeTradingViewSymbol('fx vol 40'), 'WELTRADE:FX-Vol-40');
   assert.equal(getCorrelatedSmtSymbol('WELTRADE:PainX-400'), 'WELTRADE:GainX-400');
   assert.equal(getCorrelatedSmtSymbol('WELTRADE:FX-Vol-40'), 'WELTRADE:SFX-Vol-40');
+
+  assert.equal(mapSlotToWeltradeInterval('Monthly'), '1M');
+  assert.equal(mapSlotToWeltradeInterval('5M'), '5');
+  assert.equal(mapSlotToWeltradeInterval('15M'), '15');
+
+  const url = buildWeltradeEmbedUrl({
+    symbol: 'WELTRADE:PlusX-1',
+    interval: '5M',
+    theme: 'dark',
+    lang: 'en',
+  });
+  assert.ok(url.includes('https://weltradecharts.com/chart?'));
+  assert.ok(url.includes('symbol=PlusX-1'));
+  assert.ok(url.includes('interval=5'));
+  assert.ok(url.includes('theme=dark'));
 });
+
 
 
 

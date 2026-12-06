@@ -202,6 +202,8 @@ export async function analyzeChartStackWithGemini(params: {
   ipdaLookbackSummary?: string;
   fullMtfTelemetrySummary?: string;
   dayTraderRiskSummary?: string;
+  verifiedPriceEnvelopeSummary?: string;
+  appContextSummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
 
@@ -213,11 +215,15 @@ export async function analyzeChartStackWithGemini(params: {
         params.tradingViewInterval ? `Active TradingView Chart Interval: ${params.tradingViewInterval}` : '',
         `Current NY Time: ${params.nyTime}`,
         `Session Context: ${params.killzone}`,
+        params.verifiedPriceEnvelopeSummary
+          ? `MANDATORY VERIFIED PRICE ENVELOPE FOR ${params.symbol} (STRICT SCALE GUARDRAIL — EVERY SINGLE PRICE IN YOUR OUTPUT MUST STAY WITHIN THIS ASSET'S VERIFIED MARKET SCALE; NEVER IMPORT PRICES FROM OTHER ASSETS LIKE 111,000 OR 21,000 IF THIS ASSET TRADES AROUND DIFFERENT LEVELS):\n${params.verifiedPriceEnvelopeSummary}`
+          : '',
         params.ipdaTimeSummary ? `IPDA Time & Quarterly Engine:\n${params.ipdaTimeSummary}` : '',
         params.ipdaLookbackSummary ? `IPDA 20/40/60-Day Dealing Matrix:\n${params.ipdaLookbackSummary}` : '',
         params.fullMtfTelemetrySummary ? `VERIFIED ALGORITHMIC 8-TIMEFRAME OHLCV & ICT DETECTION DOSSIER (USE THESE EXACT MEASURED PRICES, NEVER FABRICATE):\n${params.fullMtfTelemetrySummary}` : '',
         params.dayTraderRiskSummary ? `${params.dayTraderRiskSummary}` : '',
         params.assetDossierContext ? `PERSISTENT ASSET MEMORY DOSSIER (Historical Smart Money Continuity — stay true to valid prior analysis unless structurally invalidated):\n${params.assetDossierContext}` : '',
+        params.appContextSummary ? `FULL APPLICATION HUD CONTEXT:\n${params.appContextSummary}` : '',
         params.anchorHigh !== undefined && params.anchorLow !== undefined
           ? `User Anchor Leg: High=${params.anchorHigh}, Low=${params.anchorLow}`
           : 'User Anchor Leg: Derive strictly from visible manipulation leg on chart.',
@@ -252,6 +258,36 @@ export async function analyzeChartStackWithGemini(params: {
   return response.text ?? 'No analysis returned by model.';
 }
 
+export async function repairChartReportPricesWithGemini(params: {
+  symbol: string;
+  draftReport: string;
+  suspiciousPrices: number[];
+  verifiedPriceEnvelopeSummary: string;
+  fullMtfTelemetrySummary?: string;
+}): Promise<string> {
+  const ai = getAiClient();
+  const prompt = [
+    `The draft 10-Section report below for ${params.symbol} leaked invalid/out-of-scale price number(s): [${params.suspiciousPrices.join(', ')}].`,
+    `CORRECT VERIFIED MARKET DATA FOR ${params.symbol}:\n${params.verifiedPriceEnvelopeSummary}`,
+    params.fullMtfTelemetrySummary
+      ? `VERIFIED 8-TF OHLCV DOSSIER FOR ${params.symbol}:\n${params.fullMtfTelemetrySummary}`
+      : '',
+    `TASK: Rewrite the COMPLETE 10-Section + Section 9.5 Master Standard Analysis for ${params.symbol} keeping all structural sections intact, replacing EVERY invalid/foreign price with the exact verified prices from ${params.symbol}'s live market feed above.`,
+    `Draft to Repair:\n${params.draftReport}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const response = await generateWithResilientFallback(ai, {
+    contents: prompt,
+    config: {
+      systemInstruction: ICT_ANALYST_SYSTEM_PROMPT,
+    },
+  });
+
+  return response.text ?? params.draftReport;
+}
+
 export async function runIctCopilotTurnWithGemini(params: {
   symbol: string;
   correlatedSymbol?: string;
@@ -267,6 +303,7 @@ export async function runIctCopilotTurnWithGemini(params: {
   ipdaTimeSummary?: string;
   ipdaLookbackSummary?: string;
   fullMtfTelemetrySummary?: string;
+  appContextSummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
   const isAtM1 = params.activeTimeframe.trim().toUpperCase() === '1M' || params.capturedTimeframes.some((t) => t.toUpperCase() === '1M');
@@ -280,6 +317,7 @@ export async function runIctCopilotTurnWithGemini(params: {
         `Top-Down Stack Captured So Far: ${params.capturedTimeframes.join(' -> ') || 'None yet'}`,
         `1M Execution Gate Status: ${isAtM1 ? '1M REACHED — READY FOR FINAL EXECUTION DECISION' : 'WALKING HTF->LTF — GATHER BIAS & LIQUIDITY BEFORE 1M ENTRY'}`,
         `NY Time: ${params.nyTime} | Killzone: ${params.killzone}`,
+        params.appContextSummary ? `FULL APPLICATION HUD CONTEXT:\n${params.appContextSummary}` : '',
         params.ipdaTimeSummary ? `IPDA Time & Quarterly Engine:\n${params.ipdaTimeSummary}` : '',
         params.ipdaLookbackSummary ? `IPDA 20/40/60-Day Dealing Matrix:\n${params.ipdaLookbackSummary}` : '',
         params.fullMtfTelemetrySummary ? `Algorithmic ICT Structural Detections:\n${params.fullMtfTelemetrySummary}` : '',
@@ -436,6 +474,7 @@ export async function runCommandWithGemini(params: {
   maxRiskPct: number;
   artifacts: string[];
   tradeCount: number;
+  appContextSummary?: string;
 }): Promise<string> {
   const ai = getAiClient();
 
@@ -453,9 +492,12 @@ export async function runCommandWithGemini(params: {
     model: 'gemini-4-hydrogen',
     contents: [
       `Workspace Telemetry: ${contextSummary}`,
+      params.appContextSummary ? `Full Live HUD State:\n${params.appContextSummary}` : '',
       `Long-Term Memory Core:\n${memorySummary}`,
       `Operator Request: ${params.command}`,
-    ].join('\n\n'),
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
     config: {
       systemInstruction: `You are JARVIS (Mark-LVII Core), an experienced operator and systems architect.
 Rules:

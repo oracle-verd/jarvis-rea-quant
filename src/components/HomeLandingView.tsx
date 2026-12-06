@@ -6,6 +6,7 @@ import {
   BrainCircuit,
   Ear,
   ExternalLink,
+  Eye,
   FlaskConical,
   Mic,
   MicOff,
@@ -87,6 +88,8 @@ interface HomeLandingViewProps {
   onToggleWakeWord: () => void;
   autoSpeakReplies: boolean;
   onToggleAutoSpeak: () => void;
+  visionStreamingEnabled?: boolean;
+  onToggleVisionStreaming?: () => void;
   micLevel: number;
   speakerLevel: number;
   liveInputTranscript: string;
@@ -94,6 +97,15 @@ interface HomeLandingViewProps {
   voiceError: string | null;
   onStartVoice: () => void;
   onStopVoice: () => void;
+  visionInspector?: {
+    previewUrl: string | null;
+    mode: string;
+    capturedAt: string | null;
+    controlsCount: number;
+    realChartReady: boolean;
+    capturing: boolean;
+  };
+  onVerifyVisionCapture?: () => void;
 }
 
 function formatUptime(sec: number): string {
@@ -142,6 +154,8 @@ export function HomeLandingView({
   onToggleWakeWord,
   autoSpeakReplies,
   onToggleAutoSpeak,
+  visionStreamingEnabled = true,
+  onToggleVisionStreaming,
   micLevel,
   speakerLevel,
   liveInputTranscript,
@@ -149,11 +163,14 @@ export function HomeLandingView({
   voiceError,
   onStartVoice,
   onStopVoice,
+  visionInspector,
+  onVerifyVisionCapture,
 }: HomeLandingViewProps) {
   const [holoMode, setHoloMode] = useState<HoloVisualMode>('merged');
   const [quickInput, setQuickInput] = useState('');
   const [sending, setSending] = useState(false);
   const [pulsePeriod, setPulsePeriod] = useState<EquityPeriodFilter>('ALL');
+  const [visionPreviewOpen, setVisionPreviewOpen] = useState(false);
 
   const isLive = voiceStatus === 'live';
   const isConnecting = voiceStatus === 'connecting';
@@ -395,6 +412,21 @@ export function HomeLandingView({
                     Auto-Speak
                   </label>
 
+                  {onToggleVisionStreaming && (
+                    <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] px-2.5 py-1.5 rounded-lg ac-surface cursor-pointer whitespace-nowrap">
+                      <input
+                        type="checkbox"
+                        checked={visionStreamingEnabled}
+                        onChange={onToggleVisionStreaming}
+                      />
+                      <Eye
+                        className={`w-3.5 h-3.5 ${visionStreamingEnabled ? 'text-[#5DBE8A]' : 'text-[#646D67]'}`}
+                        aria-hidden="true"
+                      />
+                      HUD Vision
+                    </label>
+                  )}
+
                   {isLive && (
                     <button
                       type="button"
@@ -405,7 +437,49 @@ export function HomeLandingView({
                       {muted ? 'Unmute' : 'Mute'}
                     </button>
                   )}
+
+                  {onVerifyVisionCapture && (
+                    <button
+                      type="button"
+                      data-testid="home-vision-inspector-btn"
+                      onClick={() => setVisionPreviewOpen((v) => !v)}
+                      className="ac-glass-btn inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap"
+                    >
+                      <Eye className="w-3.5 h-3.5 text-[#5DBE8A]" aria-hidden="true" />
+                      Vision Preview
+                    </button>
+                  )}
                 </div>
+
+                {visionPreviewOpen && onVerifyVisionCapture && (
+                  <div
+                    data-vision-ignore="true"
+                    className="p-3 rounded-lg ac-surface border border-black/[0.08] dark:border-white/[0.08] space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                      <span className="text-[#646D67] dark:text-[#8E9892]">
+                        {visionInspector?.mode ?? 'standby'} · {visionInspector?.controlsCount ?? 0} controls
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="home-capture-vision-btn"
+                        disabled={visionInspector?.capturing}
+                        onClick={onVerifyVisionCapture}
+                        className="ac-primary-btn px-2.5 py-1 rounded-lg text-xs font-medium disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        {visionInspector?.capturing ? 'Capturing...' : 'Capture Live DOM Frame'}
+                      </button>
+                    </div>
+                    {visionInspector?.previewUrl && (
+                      <img
+                        src={visionInspector.previewUrl}
+                        alt="Live JARVIS full-app vision frame preview"
+                        referrerPolicy="no-referrer"
+                        className="w-full max-h-48 object-contain rounded border border-white/10 bg-[#070b12]"
+                      />
+                    )}
+                  </div>
+                )}
 
                 {(liveInputTranscript || liveOutputTranscript) && (
                   <div className="p-2.5 rounded-lg ac-surface text-xs font-mono space-y-1">

@@ -4,7 +4,7 @@ import { AutomationMemoryView } from './components/AutomationMemoryView';
 import { BacktestTrainingView } from './components/BacktestTrainingView';
 import { CoreCommandView } from './components/CoreCommandView';
 import { HomeLandingView } from './components/HomeLandingView';
-import { IctDexterView } from './components/IctDexterView';
+import { IctDexterView, type IctDeskTelemetrySummary } from './components/IctDexterView';
 import { LearningJournalView } from './components/LearningJournalView';
 import { ReLabView } from './components/ReLabView';
 import { ScannerDeskView } from './components/ScannerDeskView';
@@ -31,7 +31,21 @@ import {
   WorkspaceState,
   WorkspaceSummaryItem,
 } from './components/types';
-import { IctVoiceDirective, useJarvisVoice } from './hooks/useJarvisVoice';
+import {
+  IctVoiceDirective,
+  type UiActionExecutionCallbackResult,
+  useJarvisVoice,
+  type VisionCompositeResult,
+} from './hooks/useJarvisVoice';
+import {
+  buildFullAppUiContext,
+  captureFullAppLiveScreenshot,
+  collectVisibleDomSnapshot,
+  computeUiContextFingerprint,
+  formatAppContextForPrompt,
+  type FullAppUiContext,
+} from './lib/appVisionBridge';
+import { executeUiTarsAction, type UiTarsActionRequest } from './lib/uiTarsExecutor';
 import { BacktestResult } from './lib/backtestEngine';
 import {
   loadSnapshotFromFirestoreVault,
@@ -107,10 +121,38 @@ export default function App() {
     error: null,
   });
 
+  const [ictTelemetry, setIctTelemetry] = useState<IctDeskTelemetrySummary | null>(null);
+  const ictTelemetryRef = useRef<IctDeskTelemetrySummary | null>(null);
+  ictTelemetryRef.current = ictTelemetry;
+
+  const [visionInspectorState, setVisionInspectorState] = useState<{
+    previewUrl: string | null;
+    mode: string;
+    capturedAt: string | null;
+    controlsCount: number;
+    realChartReady: boolean;
+    capturing: boolean;
+  }>({
+    previewUrl: null,
+    mode: 'standby',
+    capturedAt: null,
+    controlsCount: 0,
+    realChartReady: false,
+    capturing: false,
+  });
+
+  const realChartCacheRef = useRef<{
+    key: string;
+    previewUrl: string;
+    fetchedAt: number;
+  } | null>(null);
+  const realChartInFlightRef = useRef<string | null>(null);
+
   const vaultUserRef = useRef<User | null>(null);
   vaultUserRef.current = vaultUser;
   const lastMirroredHashRef = useRef<string | null>(null);
   const lastCloudHashRef = useRef<string | null>(null);
+  const lastSentUiFpRef = useRef<string>('');
 
   const activeAccent = MARK57_ACCENTS.find((a) => a.id === accentId) ?? MARK57_ACCENTS[0];
 
@@ -148,7 +190,204 @@ export default function App() {
     setIctDirective({ nonce: Date.now(), directive });
   }, []);
 
-  const voice = useJarvisVoice(handleVoiceStateSync, handleRebuiltSync, handleIctDirective);
+  const handleAppNavigate = useCallback((section: NavSection) => {
+    setActiveSection(section);
+  }, []);
+
+  const handleIctTelemetryChange = useCallback((summary: IctDeskTelemetrySummary) => {
+    setIctTelemetry(summary);
+    ictTelemetryRef.current = summary;
+  }, []);
+
+  const buildCurrentAppContext = useCallback((): FullAppUiContext => {
+    const t = ictTelemetryRef.current;
+    const openPos = (activeWorkspace?.paperPositions ?? [])
+      .filter((p) => p.status === 'OPEN')
+      .map((p) => ({
+        symbol: p.symbol,
+        direction: (p.side === 'LONG' ? 'BULLISH' : 'BEARISH') as 'BULLISH' | 'BEARISH',
+        entryPrice: p.entryPrice,
+        stopLoss: p.stopLoss,
+        tp1: p.tp1,
+        tp2: p.tp2,
+        unrealizedR: p.unrealizedR,
+      }));
+    const backtestSummary = latestBacktest
+      ? `${latestBacktest.metrics.winRatePct.toFixed(1)}% WR | PF ${latestBacktest.metrics.profitFactor.toFixed(2)} | Net ${latestBacktest.metrics.netReturnPct >= 0 ? '+' : ''}${latestBacktest.metrics.netReturnPct.toFixed(1)}% (${latestBacktest.metrics.totalTrades} trades)`
+      : null;
+
+    const domSnap = collectVisibleDomSnapshot();
+    const tKey = t ? `${t.symbol}|${t.timeframe}|${themeMode}` : '';
+    const hasFreshRealChart = Boolean(
+      tKey &&
+        realChartCacheRef.current?.key === tKey &&
+        Date.now() - realChartCacheRef.current.fetchedAt < 30_000,
+    );
+
+    return buildFullAppUiContext({
+      activeSection,
+      activeMode: workspaceState.activeMode,
+      nyTime: nyClock.nyTime,
+      killzone: nyClock.killzone,
+      sandboxVerified: workspaceState.sandboxVerified,
+      maxRiskPct: activeWorkspace?.maxRiskPct ?? workspaceState.maxRiskPct,
+      workspaceName: activeWorkspace?.name ?? '$100k Prop Eval',
+      equityUsd: capitalMetrics?.currentEquityUsd ?? null,
+      availableCapitalUsd: capitalMetrics?.availableCapitalUsd ?? null,
+      openPositions: openPos,
+      journalTradesCount: journalStats.totalTrades,
+      journalWinRatePct: journalStats.winRatePct,
+      journalExpectancyR: journalStats.expectancyR,
+      artifactsCount: artifacts.length,
+      reportsCount: reports.length,
+      autonomousCycles: vaultStatus.autonomousCycles,
+      latestBacktestSummary: backtestSummary,
+      ictDesk: t
+        ? {
+            symbol: t.symbol,
+            correlatedSymbol: t.correlatedSymbol,
+            timeframe: t.timeframe,
+            lastPrice: t.lastPrice,
+            liveQuoteMid: t.liveQuoteMid,
+            chartLoaded: t.chartLoaded,
+            framesCaptured: t.framesCaptured,
+            fiveMinCandlesCount: t.fiveMinCandlesCount,
+            fiveMinSource: t.fiveMinSource,
+            quantBias: t.quantBias,
+            quantScore: t.quantScore,
+            fvgSummary: t.fvgSummary,
+            sdLevels: t.sdLevels,
+            reportExcerpt: t.reportExcerpt ?? null,
+          }
+        : null,
+      domSnapshot: domSnap,
+      uiTree: domSnap.uiTree,
+      visibleTables: domSnap.visibleTables,
+      realChartPixelsReady: hasFreshRealChart,
+    });
+  }, [
+    activeSection,
+    workspaceState.activeMode,
+    workspaceState.sandboxVerified,
+    workspaceState.maxRiskPct,
+    nyClock.nyTime,
+    nyClock.killzone,
+    activeWorkspace,
+    capitalMetrics?.currentEquityUsd,
+    capitalMetrics?.availableCapitalUsd,
+    journalStats.totalTrades,
+    journalStats.winRatePct,
+    journalStats.expectancyR,
+    artifacts.length,
+    reports.length,
+    vaultStatus.autonomousCycles,
+    latestBacktest,
+    themeMode,
+  ]);
+
+  const buildCurrentAppContextRef = useRef(buildCurrentAppContext);
+  buildCurrentAppContextRef.current = buildCurrentAppContext;
+
+  const ensureRealChartPreview = useCallback(async (forceRefresh = false): Promise<string | null> => {
+    const t = ictTelemetryRef.current;
+    if (!t?.symbol) return null;
+    const key = `${t.symbol}|${t.timeframe}|${themeMode}`;
+    const cached = realChartCacheRef.current;
+    if (!forceRefresh && cached && cached.key === key && Date.now() - cached.fetchedAt < 22_000) {
+      return cached.previewUrl;
+    }
+    if (realChartInFlightRef.current === key && !forceRefresh) {
+      return cached?.key === key ? cached.previewUrl : null;
+    }
+    realChartInFlightRef.current = key;
+    try {
+      const qs = new URLSearchParams({
+        symbol: t.symbol,
+        tf: t.timeframe,
+        theme: themeMode,
+        ...(forceRefresh ? { force: '1' } : {}),
+      });
+      const resp = await fetch(`/api/vision/chart-capture?${qs.toString()}`);
+      if (!resp.ok) return null;
+      const data = (await resp.json()) as { ok?: boolean; previewUrl?: string };
+      if (data.ok && data.previewUrl) {
+        realChartCacheRef.current = {
+          key,
+          previewUrl: data.previewUrl,
+          fetchedAt: Date.now(),
+        };
+        return data.previewUrl;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (realChartInFlightRef.current === key) {
+        realChartInFlightRef.current = null;
+      }
+    }
+  }, [themeMode]);
+
+  const handleRequestVisionComposite = useCallback(
+    async (opts?: { forceChartRefresh?: boolean }): Promise<VisionCompositeResult | null> => {
+      setVisionInspectorState((prev) => ({ ...prev, capturing: true }));
+      try {
+        const chartPixelDataUrl =
+          activeSection === 'ict' ? await ensureRealChartPreview(Boolean(opts?.forceChartRefresh)) : null;
+        const ctx = buildCurrentAppContextRef.current();
+        const t = ictTelemetryRef.current;
+        const composite = await captureFullAppLiveScreenshot({
+          ctx,
+          candles: t?.candles ?? [],
+          dossier: t?.dossier ?? null,
+          analysis: t?.analysis ?? null,
+          liveQuote: t?.liveQuote ?? null,
+          chartPixelDataUrl,
+        });
+        if (!composite) return null;
+        setVisionInspectorState({
+          previewUrl: composite.previewUrl,
+          mode: composite.mode,
+          capturedAt: new Date().toLocaleTimeString(),
+          controlsCount: ctx.uiTree?.length ?? 0,
+          realChartReady: Boolean(chartPixelDataUrl),
+          capturing: false,
+        });
+        return {
+          mimeType: composite.mimeType,
+          dataBase64: composite.dataBase64,
+          previewUrl: composite.previewUrl,
+          mode: composite.mode,
+          summary: formatAppContextForPrompt(ctx),
+        };
+      } finally {
+        setVisionInspectorState((prev) => (prev.capturing ? { ...prev, capturing: false } : prev));
+      }
+    },
+    [activeSection, ensureRealChartPreview],
+  );
+
+  const handleExecuteUiAction = useCallback(
+    async (actionReq: UiTarsActionRequest): Promise<UiActionExecutionCallbackResult> => {
+      const outcome = await executeUiTarsAction(actionReq);
+      const updatedCtx = buildCurrentAppContextRef.current();
+      return {
+        outcome,
+        context: updatedCtx,
+        updatedSummary: formatAppContextForPrompt(updatedCtx),
+      };
+    },
+    [],
+  );
+
+  const voice = useJarvisVoice(
+    handleVoiceStateSync,
+    handleRebuiltSync,
+    handleIctDirective,
+    handleAppNavigate,
+    handleRequestVisionComposite,
+    handleExecuteUiAction,
+  );
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -175,6 +414,60 @@ export default function App() {
     }, 4000);
     return () => window.clearInterval(id);
   }, [refreshTelemetry]);
+
+  // Continuous Full-App Context + <=1 FPS HUD/Chart Vision Streaming while Live Voice Link is active
+  useEffect(() => {
+    if (voice.voiceStatus !== 'live') {
+      lastSentUiFpRef.current = '';
+      return;
+    }
+
+    const pushUiSnapshotIfChanged = () => {
+      const ctx = buildCurrentAppContextRef.current();
+      const fp = computeUiContextFingerprint(ctx);
+      if (fp !== lastSentUiFpRef.current) {
+        lastSentUiFpRef.current = fp;
+        voice.sendUiContextSnapshot(ctx);
+      }
+    };
+
+    pushUiSnapshotIfChanged();
+
+    const uiTimer = window.setInterval(pushUiSnapshotIfChanged, 1800);
+    let visionTimer: number | null = null;
+    let frameBusy = false;
+    if (voice.visionStreamingEnabled) {
+      visionTimer = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+        if (frameBusy) return;
+        frameBusy = true;
+        void handleRequestVisionComposite()
+          .then((composite) => {
+            if (composite) {
+              voice.sendLiveVisionFrame(composite.dataBase64, composite.mimeType, {
+                announce: false,
+              });
+            }
+          })
+          .finally(() => {
+            frameBusy = false;
+          });
+      }, 1500);
+    }
+
+    return () => {
+      window.clearInterval(uiTimer);
+      if (visionTimer !== null) window.clearInterval(visionTimer);
+    };
+  }, [
+    voice.voiceStatus,
+    voice.visionStreamingEnabled,
+    voice.sendUiContextSnapshot,
+    voice.sendLiveVisionFrame,
+    handleRequestVisionComposite,
+    activeSection,
+    ictTelemetry,
+  ]);
 
   const refreshWorkspaceState = useCallback(async () => {
     const [wsResp, btResp, journalResp] = await Promise.all([
@@ -593,10 +886,11 @@ export default function App() {
       return;
     }
 
+    const appContextSummary = formatAppContextForPrompt(buildCurrentAppContext());
     const resp = await fetch('/api/command', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command }),
+      body: JSON.stringify({ command, appContextSummary }),
     });
     const data = await resp.json();
     if (data.state || data.rebuiltApps || data.rebuiltApp || data.artifacts || data.reports) {
@@ -622,6 +916,7 @@ export default function App() {
   }
 
   const effectiveMaxRiskPct = activeWorkspace?.maxRiskPct ?? workspaceState.maxRiskPct;
+  const currentAppContextSummary = formatAppContextForPrompt(buildCurrentAppContext());
 
   return (
     <div className="min-h-screen bg-[#F7F8F7] dark:bg-[#0E1310] text-[#161B18] dark:text-[#E8ECE9] flex flex-col lg:flex-row transition-colors duration-200">
@@ -708,6 +1003,8 @@ export default function App() {
               onToggleWakeWord={() => voice.setWakeWordEnabled((w) => !w)}
               autoSpeakReplies={autoSpeakReplies}
               onToggleAutoSpeak={() => setAutoSpeakReplies((v) => !v)}
+              visionStreamingEnabled={voice.visionStreamingEnabled}
+              onToggleVisionStreaming={() => voice.setVisionStreamingEnabled((v) => !v)}
               micLevel={voice.micLevel}
               speakerLevel={voice.speakerLevel}
               liveInputTranscript={voice.liveInputTranscript}
@@ -715,6 +1012,8 @@ export default function App() {
               voiceError={voice.voiceError}
               onStartVoice={() => void voice.startVoiceSession()}
               onStopVoice={voice.stopVoiceSession}
+              visionInspector={visionInspectorState}
+              onVerifyVisionCapture={() => void handleRequestVisionComposite({ forceChartRefresh: true })}
             />
           )}
 
@@ -749,6 +1048,8 @@ export default function App() {
               onSpeakTextReply={voice.speakTextReply}
               onSendLiveVisionFrame={voice.sendLiveVisionFrame}
               ictDirective={ictDirective}
+              appContextSummary={currentAppContextSummary}
+              onIctTelemetryChange={handleIctTelemetryChange}
               onJournalSynced={({ trades: t, ruleWeights: rw, stats: s }) => {
                 setTrades(t);
                 setRuleWeights(rw);
@@ -813,6 +1114,13 @@ export default function App() {
                   voiceError={voice.voiceError}
                   autoSpeakReplies={autoSpeakReplies}
                   onToggleAutoSpeak={() => setAutoSpeakReplies((v) => !v)}
+                  visionStreamingEnabled={voice.visionStreamingEnabled}
+                  onToggleVisionStreaming={() => voice.setVisionStreamingEnabled((v) => !v)}
+                  proactiveVideoEnabled={voice.proactiveVideoEnabled}
+                  onToggleProactiveVideo={() => voice.setProactiveVideoEnabled((v) => !v)}
+                  visionInspector={visionInspectorState}
+                  lastUiActionNote={voice.lastUiActionNote}
+                  onVerifyVisionCapture={() => void handleRequestVisionComposite({ forceChartRefresh: true })}
                   onStartVoice={() => void voice.startVoiceSession()}
                   onStopVoice={voice.stopVoiceSession}
                   accent={activeAccent}

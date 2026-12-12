@@ -8,6 +8,7 @@ import {
   computeUiContextFingerprint,
   type FullAppUiContext,
 } from '../lib/appVisionBridge';
+import { getAudioContextConstructor } from '../lib/deviceCompat';
 import type { UiTarsActionOutcome, UiTarsActionRequest } from '../lib/uiTarsExecutor';
 import {
   ArtifactSummary,
@@ -340,9 +341,32 @@ export function useJarvisVoice(
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setVoiceStatus('error');
-      setVoiceError('Microphone capture is unavailable in this browser context.');
+      setVoiceError(
+        typeof window !== 'undefined' && !window.isSecureContext
+          ? 'Microphone capture requires HTTPS (or localhost) on iOS, Android, and desktop browsers.'
+          : 'Microphone capture is unavailable in this browser context. Try Audio Co-Pilot or Chrome/Safari.',
+      );
       return;
     }
+
+    const AudioCtx = getAudioContextConstructor();
+    if (!AudioCtx) {
+      setVoiceStatus('error');
+      setVoiceError('WebAudio API is not supported in this browser.');
+      return;
+    }
+
+    const createCtx = (sampleRate: number) => {
+      try {
+        return new AudioCtx({ sampleRate });
+      } catch {
+        return new AudioCtx();
+      }
+    };
+
+    // Pre-create and resume playback AudioContext synchronously within the tap gesture for iOS Safari
+    const preUnlockedOutputCtx = createCtx(24000);
+    void preUnlockedOutputCtx.resume().catch(() => {});
 
     let micStream: MediaStream;
     try {
@@ -358,6 +382,7 @@ export function useJarvisVoice(
         try {
           micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
         } catch (fallbackErr) {
+          void preUnlockedOutputCtx.close().catch(() => {});
           setVoiceStatus('error');
           setVoiceError(
             fallbackErr instanceof Error
@@ -367,6 +392,7 @@ export function useJarvisVoice(
           return;
         }
       } else {
+        void preUnlockedOutputCtx.close().catch(() => {});
         setVoiceStatus('error');
         const isDenied =
           firstErr instanceof DOMException &&
@@ -400,7 +426,7 @@ export function useJarvisVoice(
             );
           } else {
             setVoiceError(
-              'Microphone permission is denied in browser settings. Click the tune/lock icon in your address bar, allow Microphone, and reload (or open in a new tab).',
+              'Microphone permission is denied in browser settings. Allow Microphone access in Safari/Chrome site settings and reload.',
             );
           }
         } else {
@@ -415,8 +441,8 @@ export function useJarvisVoice(
     }
 
     streamRef.current = micStream;
-    const inputCtx = new AudioContext({ sampleRate: 16000 });
-    const outputCtx = new AudioContext({ sampleRate: 24000 });
+    const inputCtx = createCtx(16000);
+    const outputCtx = preUnlockedOutputCtx;
     inputCtxRef.current = inputCtx;
     outputCtxRef.current = outputCtx;
     audioStreamerRef.current = new AudioStreamer(outputCtx, {
@@ -466,7 +492,18 @@ export function useJarvisVoice(
     setLiveOutputTranscript('');
     setVoiceStatus('connecting');
 
-    const outputCtx = new AudioContext({ sampleRate: 24000 });
+    const AudioCtx = getAudioContextConstructor();
+    if (!AudioCtx) {
+      setVoiceStatus('error');
+      setVoiceError('WebAudio API is not supported in this browser.');
+      return;
+    }
+    let outputCtx: AudioContext;
+    try {
+      outputCtx = new AudioCtx({ sampleRate: 24000 });
+    } catch {
+      outputCtx = new AudioCtx();
+    }
     outputCtxRef.current = outputCtx;
     audioStreamerRef.current = new AudioStreamer(outputCtx, {
       onLevel: updateSpeakerLevel,

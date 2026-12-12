@@ -10,6 +10,8 @@ import {
   TradeRecord,
 } from '../lib/learningJournal';
 import { EquityCurveChart } from './OverviewPulseCharts';
+import { PerformanceMatrixPanel } from './PerformanceMatrixPanel';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import { JournalStats, ReadinessStepState } from './types';
 
 interface LearningJournalViewProps {
@@ -208,6 +210,8 @@ export function LearningJournalView({
         </p>
       </div>
 
+      <SectionGuidePanel sectionId="journal" />
+
       {/* KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="ac-surface rounded-2xl p-4">
@@ -251,6 +255,8 @@ export function LearningJournalView({
         periodOptions={['SESSION', '7D', '30D', '90D', 'ALL']}
         valueMode="R"
       />
+
+      <PerformanceMatrixPanel trades={trades} />
 
       {/* Log Trade + Sample-Size Weight Gate */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">

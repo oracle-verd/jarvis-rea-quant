@@ -52,6 +52,21 @@ export interface DexterLabProjections {
   sdNeg4_0: number;
 }
 
+export type IctEntryModelKind =
+  | 'ICT_2022_FVG'
+  | 'UNICORN_BREAKER'
+  | 'IFVG_REVERSION'
+  | 'CISD_ORDER_BLOCK'
+  | 'OTE_RETRACEMENT'
+  | 'CONDITIONAL_LIQUIDITY'
+  | 'NO_MODEL';
+
+export type IctActionState =
+  | 'EXECUTE_NOW'
+  | 'LIMIT_AT_POI'
+  | 'CONDITIONAL_TRIGGER'
+  | 'WAIT';
+
 export interface IctSetupAnalysis {
   ok: boolean;
   symbol: string;
@@ -60,6 +75,16 @@ export interface IctSetupAnalysis {
   htfBias: Bias;
   ltfBias: Bias;
   verdict: Bias;
+  actionState?: IctActionState;
+  entryModel?: IctEntryModelKind;
+  entryModelLabel?: string;
+  entryModelNotes?: string;
+  poiZone?: {
+    low: number;
+    high: number;
+    midpoint: number;
+    label: string;
+  } | null;
   ictStages: {
     liquiditySweep: boolean;
     displacement: boolean;
@@ -67,6 +92,7 @@ export interface IctSetupAnalysis {
     fvgOte: boolean;
   };
   sweep: LiquiditySweep | null;
+  cisd?: CisdEvent | null;
   mss: {
     confirmed: boolean;
     brokenLevel: number | null;
@@ -134,18 +160,29 @@ export function detectLatestSweep(candles: Candle[], swings: SwingPoint[]): Liqu
 
   for (let idx = candles.length - 1; idx >= 1; idx--) {
     const bar = candles[idx];
+    const prev1 = candles[idx - 1];
+    const prev2 = idx >= 2 ? candles[idx - 2] : null;
     const priorHighs = swings.filter((s) => s.kind === 'BSL_HIGH' && s.index < idx - 1);
     const priorLows = swings.filter((s) => s.kind === 'SSL_LOW' && s.index < idx - 1);
 
     if (priorHighs.length > 0) {
       const refHigh = priorHighs.reduce((a, b) => (b.index > a.index ? b : a));
-      if (bar.high > refHigh.price && bar.close < refHigh.price) {
+      // 1-candle wick purge OR 2-3 candle raid-and-reclaim sweep
+      const multiCandleRaidHigh =
+        (prev1.high > refHigh.price || (prev2 !== null && prev2.high > refHigh.price)) &&
+        bar.close < refHigh.price;
+      if ((bar.high > refHigh.price && bar.close < refHigh.price) || multiCandleRaidHigh) {
+        const extremePrice = Math.max(
+          bar.high,
+          prev1.high,
+          prev2 ? prev2.high : -Infinity,
+        );
         return {
           sweepIndex: idx,
           timestamp: bar.timestamp,
           sweptPoolKind: 'BSL',
           sweptLevel: refHigh.price,
-          extremePrice: bar.high,
+          extremePrice,
           expectedDirection: 'BEARISH',
         };
       }
@@ -153,13 +190,22 @@ export function detectLatestSweep(candles: Candle[], swings: SwingPoint[]): Liqu
 
     if (priorLows.length > 0) {
       const refLow = priorLows.reduce((a, b) => (b.index > a.index ? b : a));
-      if (bar.low < refLow.price && bar.close > refLow.price) {
+      // 1-candle wick purge OR 2-3 candle raid-and-reclaim sweep
+      const multiCandleRaidLow =
+        (prev1.low < refLow.price || (prev2 !== null && prev2.low < refLow.price)) &&
+        bar.close > refLow.price;
+      if ((bar.low < refLow.price && bar.close > refLow.price) || multiCandleRaidLow) {
+        const extremePrice = Math.min(
+          bar.low,
+          prev1.low,
+          prev2 ? prev2.low : Infinity,
+        );
         return {
           sweepIndex: idx,
           timestamp: bar.timestamp,
           sweptPoolKind: 'SSL',
           sweptLevel: refLow.price,
-          extremePrice: bar.low,
+          extremePrice,
           expectedDirection: 'BULLISH',
         };
       }
@@ -173,15 +219,15 @@ export function detectDisplacementIndices(
   candles: Candle[],
   startIdx: number,
   direction: Bias,
-  atrMult = 1.35,
-  minBodyRatio = 0.58,
+  atrMult = 1.15,
+  minBodyRatio = 0.50,
 ): number[] {
   if (candles.length < 5 || direction === 'NO_TRADE_WAIT') return [];
 
   const baselineSlice = candles
     .slice(Math.max(0, startIdx - 14), startIdx + 1)
     .map((c) => Math.max(c.high - c.low, 1e-9));
-  const baseline = median(baselineSlice);
+  const baseline = Math.max(median(baselineSlice), 1e-9);
 
   const hits: number[] = [];
   for (let i = startIdx; i < candles.length; i++) {
@@ -192,6 +238,17 @@ export function detectDisplacementIndices(
     const dirOk = direction === 'BEARISH' ? bar.close < bar.open : bar.close > bar.open;
     if (dirOk && body >= atrMult * baseline && bodyRatio >= minBodyRatio) {
       hits.push(i);
+      continue;
+    }
+
+    // 2-bar consecutive institutional displacement leg
+    if (i > startIdx && i - 1 >= 0) {
+      const prev = candles[i - 1];
+      const prevDirOk = direction === 'BEARISH' ? prev.close < prev.open : prev.close > prev.open;
+      const combinedMove = direction === 'BEARISH' ? prev.open - bar.close : bar.close - prev.open;
+      if (dirOk && prevDirOk && combinedMove >= 1.55 * baseline) {
+        hits.push(i);
+      }
     }
   }
   return hits;
@@ -350,8 +407,144 @@ export function analyzeIct2022Setup(params: {
 
   const swings = detectSwings(candles, swingLookback);
   const sweep = detectLatestSweep(candles, swings);
+  const cisd = detectCisd(candles, precision);
+  const orderBlocksAll = detectOrderBlocks(candles, precision);
+  const ifvgsAll = detectIfvgs(candles, precision);
+  const lastCandle = candles[candles.length - 1];
+  const lastClose = lastCandle?.close ?? 0;
 
+  // Fallback path when no classic sweep occurred yet: evaluate CISD + PD Array + structure SD trigger
   if (!sweep || sweep.expectedDirection === 'NO_TRADE_WAIT') {
+    const recentSlice = candles.slice(-Math.min(candles.length, 24));
+    const recentHigh = recentSlice.length ? Math.max(...recentSlice.map((c) => c.high)) : 0;
+    const recentLow = recentSlice.length ? Math.min(...recentSlice.map((c) => c.low)) : 0;
+
+    const fallbackBias: 'BULLISH' | 'BEARISH' =
+      cisd.confirmed && cisd.direction !== 'NEUTRAL'
+        ? cisd.direction
+        : htfBias !== 'NO_TRADE_WAIT'
+          ? htfBias
+          : recentHigh > recentLow && lastClose >= (recentHigh + recentLow) / 2
+            ? 'BULLISH'
+            : 'BEARISH';
+
+    const sdHigh = anchorHigh ?? recentHigh;
+    const sdLow = anchorLow ?? recentLow;
+    const hasValidRange = Number.isFinite(sdHigh) && Number.isFinite(sdLow) && sdHigh > sdLow;
+    const dexterlabSd = hasValidRange
+      ? calculateDexterLabProjections(sdHigh, sdLow, fallbackBias, precision)
+      : null;
+
+    const alignedOb = [...orderBlocksAll].reverse().find((ob) => !ob.mitigated && ob.direction === fallbackBias) ?? null;
+    const alignedIfvg = [...ifvgsAll].reverse().find((g) => g.direction === fallbackBias) ?? null;
+    const alignedFvgs = detectFvgs(candles, Math.max(1, candles.length - 20), fallbackBias);
+    const activeFvg = [...alignedFvgs].reverse().find((f) => !f.mitigated) ?? alignedFvgs[alignedFvgs.length - 1] ?? null;
+    const breakers = detectBreakersAndUnicorns(
+      candles,
+      orderBlocksAll,
+      alignedFvgs.filter((f) => f.direction === 'BULLISH'),
+      alignedFvgs.filter((f) => f.direction === 'BEARISH'),
+      precision,
+    );
+    const alignedUnicorn = [...breakers].reverse().find((b) => b.direction === fallbackBias) ?? null;
+
+    const hasCisdModel = cisd.confirmed && cisd.direction === fallbackBias && (activeFvg !== null || alignedOb !== null || alignedUnicorn !== null || alignedIfvg !== null);
+    const htfCompatible = htfBias === 'NO_TRADE_WAIT' || htfBias === fallbackBias;
+
+    if (hasCisdModel && dexterlabSd) {
+      const entryRaw =
+        alignedUnicorn?.midpoint ??
+        activeFvg?.consequentEncroachment ??
+        alignedIfvg?.ce50 ??
+        alignedOb?.meanThreshold50 ??
+        dexterlabSd.ote705;
+      const entry = roundVal(entryRaw, precision);
+      const rawSl =
+        fallbackBias === 'BEARISH'
+          ? Math.max(alignedOb?.high ?? sdHigh, sdHigh) + slBuffer
+          : Math.min(alignedOb?.low ?? sdLow, sdLow) - slBuffer;
+      const stopLoss = roundVal(rawSl, precision);
+      const risk = Math.abs(entry - stopLoss);
+      const tp1 = dexterlabSd.sdNeg1_0;
+      const tp2 = dexterlabSd.sdNeg2_0;
+      const runner = dexterlabSd.sdNeg4_0;
+      const rrTp1 = risk > 0 ? roundVal(fallbackBias === 'BEARISH' ? (entry - tp1) / risk : (tp1 - entry) / risk, 2) : 0;
+      const rrTp2 = risk > 0 ? roundVal(fallbackBias === 'BEARISH' ? (entry - tp2) / risk : (tp2 - entry) / risk, 2) : 0;
+      const rrRunner = risk > 0 ? roundVal(fallbackBias === 'BEARISH' ? (entry - runner) / risk : (runner - entry) / risk, 2) : 0;
+      const poiZone = alignedUnicorn
+        ? { low: alignedUnicorn.low, high: alignedUnicorn.high, midpoint: alignedUnicorn.midpoint, label: `${alignedUnicorn.kind} Zone` }
+        : activeFvg
+          ? { low: activeFvg.low, high: activeFvg.high, midpoint: activeFvg.consequentEncroachment, label: 'FVG C.E.' }
+          : alignedOb
+            ? { low: alignedOb.low, high: alignedOb.high, midpoint: alignedOb.meanThreshold50, label: 'Order Block MT' }
+            : alignedIfvg
+              ? { low: alignedIfvg.low, high: alignedIfvg.high, midpoint: alignedIfvg.ce50, label: 'Inversion FVG' }
+              : null;
+
+      const insidePoi = poiZone ? lastClose >= poiZone.low && lastClose <= poiZone.high : false;
+      const entryModel: IctEntryModelKind = alignedUnicorn
+        ? 'UNICORN_BREAKER'
+        : alignedIfvg && !activeFvg
+          ? 'IFVG_REVERSION'
+          : 'CISD_ORDER_BLOCK';
+      const entryModelLabel =
+        entryModel === 'UNICORN_BREAKER'
+          ? 'Unicorn / Breaker + CISD'
+          : entryModel === 'IFVG_REVERSION'
+            ? 'Inversion FVG + CISD'
+            : 'CISD + Order Block Continuation';
+
+      let score = 3; // CISD + POI present
+      if (htfBias === fallbackBias) score += 2;
+      if (activeFvg !== null) score += 1;
+      if (rrTp2 >= 2.0) score += 1;
+      const confluenceScore = Math.max(1, Math.min(10, score));
+
+      return {
+        ok: true,
+        symbol,
+        timeframe,
+        sessionKillzone,
+        htfBias,
+        ltfBias: fallbackBias,
+        verdict: htfCompatible ? fallbackBias : 'NO_TRADE_WAIT',
+        actionState: htfCompatible ? (insidePoi ? 'EXECUTE_NOW' : 'LIMIT_AT_POI') : 'CONDITIONAL_TRIGGER',
+        entryModel,
+        entryModelLabel,
+        entryModelNotes: `Confirmed ${fallbackBias} CISD @ ${cisd.referenceOpenLevel} paired with ${poiZone?.label ?? 'OTE'}.`,
+        poiZone,
+        ictStages: {
+          liquiditySweep: false,
+          displacement: detectDisplacementIndices(candles, Math.max(0, (cisd.index ?? candles.length - 5) - 1), fallbackBias).length > 0,
+          mss: false,
+          fvgOte: activeFvg !== null || poiZone !== null,
+        },
+        sweep: null,
+        cisd,
+        mss: { confirmed: false, brokenLevel: null, breakIndex: null, timestamp: null },
+        activeFvg,
+        dexterlabSd,
+        executionPlan: {
+          entry,
+          stopLoss,
+          tp1Neg1_0Sd: tp1,
+          tp2Neg2_0Sd: tp2,
+          tp2ExtNeg2_5Sd: dexterlabSd.sdNeg2_5,
+          runnerNeg4_0Sd: runner,
+          rrTp1,
+          rrTp2,
+          rrRunner,
+        },
+        confluenceScore,
+        invalidation: `Candle body close ${fallbackBias === 'BEARISH' ? 'above' : 'below'} ${stopLoss}`,
+        reason: htfCompatible
+          ? `${entryModelLabel} active without prior deep sweep; place limit or confirm sweep entry at ${entry}.`
+          : `LTF ${fallbackBias} CISD opposes HTF ${htfBias}; wait for HTF sweep or reclaim of ${stopLoss}.`,
+      };
+    }
+
+    const latestHighSwing = [...swings].reverse().find((s) => s.kind === 'BSL_HIGH');
+    const latestLowSwing = [...swings].reverse().find((s) => s.kind === 'SSL_LOW');
     return {
       ok: true,
       symbol,
@@ -360,28 +553,56 @@ export function analyzeIct2022Setup(params: {
       htfBias,
       ltfBias: 'NO_TRADE_WAIT',
       verdict: 'NO_TRADE_WAIT',
+      actionState: 'CONDITIONAL_TRIGGER',
+      entryModel: 'CONDITIONAL_LIQUIDITY',
+      entryModelLabel: 'Liquidity Trigger Watch',
+      entryModelNotes: `Monitoring BSL @ ${latestHighSwing?.price ?? sdHigh} and SSL @ ${latestLowSwing?.price ?? sdLow} for sweep + CISD.`,
+      poiZone: dexterlabSd
+        ? {
+            low: Math.min(dexterlabSd.ote62, dexterlabSd.ote79),
+            high: Math.max(dexterlabSd.ote62, dexterlabSd.ote79),
+            midpoint: dexterlabSd.ote705,
+            label: 'Dealing Range OTE (0.62–0.79)',
+          }
+        : null,
       ictStages: {
         liquiditySweep: false,
         displacement: false,
         mss: false,
-        fvgOte: false,
+        fvgOte: activeFvg !== null,
       },
       sweep: null,
+      cisd,
       mss: { confirmed: false, brokenLevel: null, breakIndex: null, timestamp: null },
-      activeFvg: null,
-      dexterlabSd: null,
+      activeFvg,
+      dexterlabSd,
       executionPlan: null,
-      confluenceScore: 1,
-      invalidation: 'No liquidity sweep detected in candle window.',
-      reason: 'Awaiting clear BSL or SSL purge followed by displacement.',
+      confluenceScore: activeFvg ? 3 : 2,
+      invalidation: 'No liquidity sweep or confirmed CISD in current candle window.',
+      reason: `Wait for raid above BSL (${roundVal(latestHighSwing?.price ?? sdHigh, precision)}) or below SSL (${roundVal(latestLowSwing?.price ?? sdLow, precision)}) with displacement.`,
     };
   }
 
   const ltfBias = sweep.expectedDirection;
   const displacements = detectDisplacementIndices(candles, sweep.sweepIndex, ltfBias);
   const mss = detectMss(candles, swings, sweep);
-  const fvgs = detectFvgs(candles, sweep.sweepIndex, ltfBias);
+  const bullFvgsAll = detectFvgs(candles, sweep.sweepIndex, 'BULLISH');
+  const bearFvgsAll = detectFvgs(candles, sweep.sweepIndex, 'BEARISH');
+  const fvgs = ltfBias === 'BULLISH' ? bullFvgsAll : bearFvgsAll;
   const activeFvg = [...fvgs].reverse().find((f) => !f.mitigated) ?? fvgs[fvgs.length - 1] ?? null;
+
+  const alignedOb =
+    [...orderBlocksAll]
+      .reverse()
+      .find((ob) => !ob.mitigated && ob.direction === ltfBias && ob.index >= Math.max(0, sweep.sweepIndex - 3)) ??
+    [...orderBlocksAll].reverse().find((ob) => !ob.mitigated && ob.direction === ltfBias) ??
+    null;
+
+  const alignedIfvg =
+    [...ifvgsAll].reverse().find((g) => g.direction === ltfBias) ?? null;
+
+  const breakers = detectBreakersAndUnicorns(candles, orderBlocksAll, bullFvgsAll, bearFvgsAll, precision);
+  const alignedUnicorn = [...breakers].reverse().find((b) => b.direction === ltfBias) ?? null;
 
   const postSweep = candles.slice(sweep.sweepIndex);
   const derivedHigh = Math.max(...postSweep.map((c) => c.high));
@@ -389,9 +610,83 @@ export function analyzeIct2022Setup(params: {
 
   const sdHigh = anchorHigh ?? derivedHigh;
   const sdLow = anchorLow ?? derivedLow;
-  const dexterlabSd = calculateDexterLabProjections(sdHigh, sdLow, ltfBias, precision);
+  const dexterlabSd =
+    sdHigh > sdLow
+      ? calculateDexterLabProjections(sdHigh, sdLow, ltfBias, precision)
+      : calculateDexterLabProjections(sdHigh + 1e-4, sdLow, ltfBias, precision);
 
-  const entry = roundVal(activeFvg ? activeFvg.consequentEncroachment : dexterlabSd.ote705, precision);
+  // Select highest-priority active ICT entry model & POI
+  let entryModel: IctEntryModelKind = 'NO_MODEL';
+  let entryModelLabel = 'Awaiting Entry Confirmation';
+  let poiZone: IctSetupAnalysis['poiZone'] = null;
+  let chosenEntry = dexterlabSd.ote705;
+
+  const hasCisdAligned = cisd.confirmed && cisd.direction === ltfBias;
+  const hasImpulse = displacements.length > 0 || hasCisdAligned;
+
+  if (alignedUnicorn && (mss.confirmed || hasCisdAligned)) {
+    entryModel = 'UNICORN_BREAKER';
+    entryModelLabel = `${alignedUnicorn.kind === 'UNICORN' ? 'ICT Unicorn (Breaker + FVG)' : 'Breaker Block'} + ${mss.confirmed ? 'MSS' : 'CISD'}`;
+    chosenEntry = activeFvg ? (activeFvg.consequentEncroachment + alignedUnicorn.midpoint) / 2 : alignedUnicorn.midpoint;
+    poiZone = {
+      low: alignedUnicorn.low,
+      high: alignedUnicorn.high,
+      midpoint: alignedUnicorn.midpoint,
+      label: alignedUnicorn.kind === 'UNICORN' ? 'Unicorn Zone' : 'Breaker Block',
+    };
+  } else if (activeFvg && mss.confirmed && hasImpulse) {
+    entryModel = 'ICT_2022_FVG';
+    entryModelLabel = 'ICT 2022 Model (Sweep + MSS + FVG)';
+    chosenEntry = activeFvg.consequentEncroachment;
+    poiZone = {
+      low: activeFvg.low,
+      high: activeFvg.high,
+      midpoint: activeFvg.consequentEncroachment,
+      label: 'FVG C.E. (50%)',
+    };
+  } else if (alignedIfvg && (hasCisdAligned || mss.confirmed)) {
+    entryModel = 'IFVG_REVERSION';
+    entryModelLabel = 'Inversion FVG (iFVG) Reclaim';
+    chosenEntry = alignedIfvg.ce50;
+    poiZone = {
+      low: alignedIfvg.low,
+      high: alignedIfvg.high,
+      midpoint: alignedIfvg.ce50,
+      label: 'Inversion FVG C.E.',
+    };
+  } else if (alignedOb && (hasCisdAligned || mss.confirmed || displacements.length > 0)) {
+    entryModel = 'CISD_ORDER_BLOCK';
+    entryModelLabel = hasCisdAligned ? 'CISD + Order Block' : 'Sweep + Order Block';
+    chosenEntry = alignedOb.meanThreshold50;
+    poiZone = {
+      low: alignedOb.low,
+      high: alignedOb.high,
+      midpoint: alignedOb.meanThreshold50,
+      label: 'Order Block MT (50%)',
+    };
+  } else if (mss.confirmed || hasCisdAligned || displacements.length > 0) {
+    entryModel = 'OTE_RETRACEMENT';
+    entryModelLabel = 'OTE (0.62–0.79) Retracement';
+    chosenEntry = dexterlabSd.ote705;
+    poiZone = {
+      low: Math.min(dexterlabSd.ote62, dexterlabSd.ote79),
+      high: Math.max(dexterlabSd.ote62, dexterlabSd.ote79),
+      midpoint: dexterlabSd.ote705,
+      label: 'OTE 0.705 Sweet Spot',
+    };
+  } else if (activeFvg) {
+    entryModel = 'CONDITIONAL_LIQUIDITY';
+    entryModelLabel = 'Sweep + FVG (Awaiting MSS/CISD)';
+    chosenEntry = activeFvg.consequentEncroachment;
+    poiZone = {
+      low: activeFvg.low,
+      high: activeFvg.high,
+      midpoint: activeFvg.consequentEncroachment,
+      label: 'Developing FVG C.E.',
+    };
+  }
+
+  const entry = roundVal(chosenEntry, precision);
   const stopLoss = roundVal(
     ltfBias === 'BEARISH' ? sweep.extremePrice + slBuffer : sweep.extremePrice - slBuffer,
     precision,
@@ -409,14 +704,38 @@ export function analyzeIct2022Setup(params: {
 
   let score = 2; // Sweep present
   if (htfBias === ltfBias) score += 2;
-  if (displacements.length > 0) score += 2;
+  else if (htfBias === 'NO_TRADE_WAIT') score += 1;
+  if (displacements.length > 0 || hasCisdAligned) score += 2;
   if (mss.confirmed) score += 2;
-  if (activeFvg !== null) score += 1;
+  else if (hasCisdAligned) score += 1;
+  if (activeFvg !== null || alignedUnicorn !== null || alignedIfvg !== null || alignedOb !== null) score += 1;
   if (rrTp2 >= 2.0) score += 1;
   const confluenceScore = Math.max(1, Math.min(10, score));
 
-  const setupReady =
-    displacements.length > 0 && mss.confirmed && activeFvg !== null && htfBias === ltfBias;
+  const htfCompatible = htfBias === ltfBias || htfBias === 'NO_TRADE_WAIT';
+  const modelReady =
+    entryModel !== 'NO_MODEL' &&
+    entryModel !== 'CONDITIONAL_LIQUIDITY' &&
+    (mss.confirmed || hasCisdAligned || (displacements.length > 0 && (activeFvg !== null || alignedOb !== null)));
+
+  const verdict: Bias = modelReady && htfCompatible ? ltfBias : 'NO_TRADE_WAIT';
+  const insidePoi = poiZone
+    ? lastClose >= poiZone.low - risk * 0.15 && lastClose <= poiZone.high + risk * 0.15
+    : risk > 0 && Math.abs(lastClose - entry) <= risk * 0.25;
+
+  let actionState: IctActionState = 'WAIT';
+  if (verdict !== 'NO_TRADE_WAIT') {
+    actionState = insidePoi ? 'EXECUTE_NOW' : 'LIMIT_AT_POI';
+  } else if (entryModel !== 'NO_MODEL') {
+    actionState = 'CONDITIONAL_TRIGGER';
+  }
+
+  const entryModelNotes =
+    verdict !== 'NO_TRADE_WAIT'
+      ? `${entryModelLabel} confirmed (${actionState === 'EXECUTE_NOW' ? 'price inside POI now' : `limit waiting at ${entry}`}).`
+      : !htfCompatible
+        ? `${entryModelLabel} on ${timeframe} (${ltfBias}) is counter to HTF ${htfBias} — treat as retracement into HTF POI or wait for ${mss.brokenLevel ?? 'structure'} shift.`
+        : `Liquidity ${sweep.sweptPoolKind} swept at ${sweep.sweptLevel}; awaiting ${!mss.confirmed ? 'MSS/CISD confirmation' : 'clean displacement'}.`;
 
   return {
     ok: true,
@@ -425,14 +744,20 @@ export function analyzeIct2022Setup(params: {
     sessionKillzone,
     htfBias,
     ltfBias,
-    verdict: setupReady ? ltfBias : 'NO_TRADE_WAIT',
+    verdict,
+    actionState,
+    entryModel,
+    entryModelLabel,
+    entryModelNotes,
+    poiZone,
     ictStages: {
       liquiditySweep: true,
-      displacement: displacements.length > 0,
-      mss: mss.confirmed,
-      fvgOte: activeFvg !== null,
+      displacement: displacements.length > 0 || hasCisdAligned,
+      mss: mss.confirmed || hasCisdAligned,
+      fvgOte: activeFvg !== null || poiZone !== null,
     },
     sweep,
+    cisd,
     mss,
     activeFvg,
     dexterlabSd,
@@ -449,6 +774,7 @@ export function analyzeIct2022Setup(params: {
     },
     confluenceScore,
     invalidation: `Candle body close ${ltfBias === 'BEARISH' ? 'above' : 'below'} ${stopLoss}`,
+    reason: entryModelNotes,
   };
 }
 
@@ -1086,42 +1412,73 @@ export function detectCisd(candles: Candle[], precision = 2): CisdEvent {
 
   for (let i = candles.length - 1; i >= 2; i--) {
     const bar = candles[i];
-    // Bullish CISD: walk back across consecutive down-close candles immediately preceding bar
+    // Bullish CISD: 1-3 up-close candles reclaiming the open of immediately preceding down-close delivery candles
     if (bar.close > bar.open) {
-      let j = i - 1;
+      let k = i;
+      let upRunCount = 0;
+      while (k >= 1 && candles[k].close > candles[k].open && upRunCount < 3) {
+        k--;
+        upRunCount++;
+      }
+      let j = k;
       let refOpen: number | null = null;
       while (j >= 0 && candles[j].close < candles[j].open) {
         refOpen = candles[j].open;
         j--;
       }
       if (refOpen !== null && bar.close > refOpen) {
-        return {
-          confirmed: true,
-          direction: 'BULLISH',
-          referenceOpenLevel: roundVal(refOpen, precision),
-          breakClose: roundVal(bar.close, precision),
-          timestamp: bar.timestamp,
-          index: i,
-        };
+        // Ensure bar i is the actual bar that first crossed above refOpen in this run
+        let prevAlreadyCrossed = false;
+        for (let p = k + 1; p < i; p++) {
+          if (candles[p].close > refOpen) {
+            prevAlreadyCrossed = true;
+            break;
+          }
+        }
+        if (!prevAlreadyCrossed) {
+          return {
+            confirmed: true,
+            direction: 'BULLISH',
+            referenceOpenLevel: roundVal(refOpen, precision),
+            breakClose: roundVal(bar.close, precision),
+            timestamp: bar.timestamp,
+            index: i,
+          };
+        }
       }
     }
-    // Bearish CISD: walk back across consecutive up-close candles immediately preceding bar
+    // Bearish CISD: 1-3 down-close candles reclaiming the open of immediately preceding up-close delivery candles
     if (bar.close < bar.open) {
-      let j = i - 1;
+      let k = i;
+      let downRunCount = 0;
+      while (k >= 1 && candles[k].close < candles[k].open && downRunCount < 3) {
+        k--;
+        downRunCount++;
+      }
+      let j = k;
       let refOpen: number | null = null;
       while (j >= 0 && candles[j].close > candles[j].open) {
         refOpen = candles[j].open;
         j--;
       }
       if (refOpen !== null && bar.close < refOpen) {
-        return {
-          confirmed: true,
-          direction: 'BEARISH',
-          referenceOpenLevel: roundVal(refOpen, precision),
-          breakClose: roundVal(bar.close, precision),
-          timestamp: bar.timestamp,
-          index: i,
-        };
+        let prevAlreadyCrossed = false;
+        for (let p = k + 1; p < i; p++) {
+          if (candles[p].close < refOpen) {
+            prevAlreadyCrossed = true;
+            break;
+          }
+        }
+        if (!prevAlreadyCrossed) {
+          return {
+            confirmed: true,
+            direction: 'BEARISH',
+            referenceOpenLevel: roundVal(refOpen, precision),
+            breakClose: roundVal(bar.close, precision),
+            timestamp: bar.timestamp,
+            index: i,
+          };
+        }
       }
     }
   }

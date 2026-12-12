@@ -231,6 +231,13 @@ export function NonCustodialReadinessSection({
               {activeAdapterMeta && (
                 <div className="text-[11px] text-[#8E9892]">{activeAdapterMeta.detail}</div>
               )}
+              {!brokerGuard.lockedToPaperOnly &&
+                brokerGuard.orderRoutingEnabled &&
+                brokerGuard.adapter !== 'PAPER_ONLY' && (
+                  <div className="text-[11px] text-[#5DBE8A]">
+                    Live driver armed ({brokerGuard.adapter}): hard SL attachment, &le;{brokerGuard.maxRiskPct.toFixed(2)}% risk cap &amp; explicit ticket confirmation enforced server-side.
+                  </div>
+                )}
             </div>
           </div>
 

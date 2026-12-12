@@ -8,6 +8,8 @@ import {
   ReaProbeId,
   STATIC_MODES,
 } from '../lib/reaProtocol';
+import { ReLabDeepPanel } from './ReLabDeepPanel';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import { ArtifactSummary, RebuiltAppSummary, WorkspaceState } from './types';
 
 interface ReLabViewProps {
@@ -416,6 +418,8 @@ export function ReLabView({
         </label>
       </div>
 
+      <SectionGuidePanel sectionId="relab" />
+
       {/* REA Engine Readiness Strip */}
       {doctorInfo && (
         <section
@@ -651,6 +655,8 @@ export function ReLabView({
           </div>
         )}
       </section>
+
+      <ReLabDeepPanel selectedArtifact={currentArtifact} sandboxVerified={sandboxVerified} />
 
       {/* Evidence Ledger + Saved Reports */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">

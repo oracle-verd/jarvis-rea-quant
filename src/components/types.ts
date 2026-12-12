@@ -1,13 +1,27 @@
 import { EvidenceLedgerReport } from '../lib/reaProtocol';
 import { RuleWeightRecord, TradeQuadrant, TradeRecord, FailureTag } from '../lib/learningJournal';
+import { MacroBlackoutAssessment, MacroCalendarEvent } from '../lib/macroCalendar';
 import { RoutineRule } from '../lib/mark57Protocol';
 import { TargetKind } from '../lib/targetSecurity';
-import { BacktestResult, ScannerAssetSnapshot, SelfTrainingEpochReport } from '../lib/backtestEngine';
+import {
+  BacktestResult,
+  ScannerAssetSnapshot,
+  SelfTrainingEpochReport,
+  WatchlistAssetSpec,
+} from '../lib/backtestEngine';
+import type { PropComplianceReport, PropEvaluationRules } from '../lib/propCompliance';
+import type { PerformanceMatrixSummary } from '../lib/performanceMatrix';
+import type {
+  EvmStaticDeepAnalysis,
+  SectionEntropyHeatmapReport,
+  YaraRuleMatch,
+} from '../lib/reaDeepInspect';
 
 export type NavSection =
   | 'home'
   | 'scanner'
   | 'ict'
+  | 'weltrade'
   | 'backtest'
   | 'journal'
   | 'core'
@@ -74,6 +88,9 @@ export interface PaperPosition {
   units: number;
   status: 'OPEN' | 'CLOSED';
   beMoved: boolean;
+  partialTp1Taken?: boolean;
+  partialTp1Pct?: number;
+  lastEvaluatedEpochMs?: number;
   markPrice: number;
   unrealizedR: number;
   unrealizedUsd: number;
@@ -86,6 +103,15 @@ export interface PaperPosition {
   rationale: string;
   openedAtUtc: string;
   closedAtUtc: string | null;
+  brokerExecution?: {
+    adapter: BrokerAdapterId;
+    mode: 'LIVE' | 'PAPER';
+    status: 'FILLED' | 'REJECTED' | 'PAPER_ONLY';
+    externalOrderId?: string;
+    mappedSymbol?: string;
+    detail: string;
+    executedAtUtc: string;
+  };
 }
 
 export interface TradingWorkspace {
@@ -99,6 +125,10 @@ export interface TradingWorkspace {
   cooldownLocked: boolean;
   cooldownReason: string | null;
   agentArmed: boolean;
+  correlationGuardMode?: 'SINGLE_PER_CLUSTER' | 'SPLIT_RISK';
+  macroBlackoutPauseEnabled?: boolean;
+  propRules?: PropEvaluationRules;
+  peakEquityUsd?: number;
   brokerGuard: BrokerPermissionGuard;
   readinessChecklist: ReadinessStepState[];
   paperPositions: PaperPosition[];
@@ -130,6 +160,7 @@ export interface WorkspaceCapitalMetrics {
   openRiskPct: number;
   availableCapitalUsd: number;
   todayRealizedR: number;
+  propCompliance?: PropComplianceReport;
 }
 
 export interface TelegramConfigStatus {
@@ -155,6 +186,35 @@ export interface TelegramConfigStatus {
   }>;
 }
 
+export interface WebPushConfigStatus {
+  supported: boolean;
+  publicKey: string;
+  enabled: boolean;
+  subscriptionCount: number;
+  devices: Array<{
+    id: string;
+    deviceLabel: string;
+    createdAtUtc: string;
+    lastDeliveredAtUtc?: string;
+  }>;
+  toggles: {
+    killzoneSweeps: boolean;
+    entryTriggers: boolean;
+    tpSlHits: boolean;
+    cooldownLocks: boolean;
+    trainingEpochs: boolean;
+  };
+  recentDeliveries: Array<{
+    id: string;
+    timestampUtc: string;
+    category: string;
+    title: string;
+    deliveredCount: number;
+    failedCount: number;
+    statusText: string;
+  }>;
+}
+
 export interface AutonomousHubStateView {
   latestBacktest: BacktestResult | null;
   epochHistory: SelfTrainingEpochReport[];
@@ -168,6 +228,16 @@ export interface AutonomousHubStateView {
     summary: string;
   }>;
   ruleWeights: RuleWeightRecord[];
+  trackedWatchlist?: WatchlistAssetSpec[];
+}
+
+export interface WatchlistMacroCalendarSummary {
+  ok: boolean;
+  source: 'forexfactory_live' | 'unavailable';
+  fetchedAtUtc: string;
+  upcomingHighImpact: MacroCalendarEvent[];
+  assessmentsBySymbol: Record<string, MacroBlackoutAssessment>;
+  error?: string;
 }
 
 export interface WatchlistScanResponse {
@@ -178,6 +248,7 @@ export interface WatchlistScanResponse {
   timeframe: string;
   topSetup: ScannerAssetSnapshot | null;
   assets: ScannerAssetSnapshot[];
+  macroCalendar?: WatchlistMacroCalendarSummary;
 }
 
 export interface ArtifactSummary {
@@ -305,6 +376,8 @@ export interface VaultSyncStatus {
   syncing: boolean;
   localSaved: boolean;
   cloudSaved: boolean;
+  quotaExceeded?: boolean;
+  upgradeUrl?: string | null;
   lastSyncedUtc: string | null;
   lastHash: string | null;
   autonomousCycles: number;
@@ -314,4 +387,49 @@ export interface VaultSyncStatus {
   error: string | null;
 }
 
+export interface SemanticSearchHitView {
+  id: string;
+  corpus: 'MEMORY' | 'TRADE' | 'DOSSIER' | 'RE_LEDGER';
+  title: string;
+  snippet: string;
+  timestampUtc: string;
+  bm25Score: number;
+  vectorScore: number;
+  combinedScore: number;
+  matchedTerms: string[];
+  metadata?: Record<string, string | number | boolean>;
+}
+
+export interface DeepInspectArtifactResponse {
+  ok: boolean;
+  artifactName: string;
+  entropyReport: SectionEntropyHeatmapReport;
+  yaraMatches: YaraRuleMatch[];
+  hostYaraAvailable: boolean;
+  error?: string;
+}
+
+export interface EvmForkSimResponse {
+  ok: boolean;
+  status: 'completed' | 'blocked';
+  artifactName: string;
+  sandboxVerified: boolean;
+  engineMode: 'FOUNDRY_ANVIL_FORK' | 'DETERMINISTIC_VM_SIM';
+  foundryAvailable: boolean;
+  forkRpcHost: string | null;
+  analysis: EvmStaticDeepAnalysis;
+  traceSteps: string[];
+  error?: string;
+}
+
+export interface ChartChromiumPoolStatusView {
+  chromiumAvailable: boolean;
+  poolWarm: boolean;
+  totalCaptures: number;
+  warmPoolCaptures: number;
+  lastLatencyMs: number | null;
+  avgLatencyMs: number | null;
+}
+
+export type { PerformanceMatrixSummary, PropComplianceReport, PropEvaluationRules };
 export type EvidenceReportItem = EvidenceLedgerReport;

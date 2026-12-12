@@ -1,5 +1,5 @@
-import { MouseEvent, useMemo, useState } from 'react';
-import { RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
+import { MouseEvent, TouchEvent, useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Clock, Layers, RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import {
   buildTradingViewEmbedUrl,
   buildWeltradeEmbedUrl,
@@ -9,16 +9,26 @@ import {
   isWeltradeSymbol,
   type TimeframeIctDossier,
 } from '../lib/ictDexter';
+import {
+  type Coupled15m5m1mAnalysis,
+  type FourHourPo3Analysis,
+} from '../lib/ictPo3MtfEngine';
 import { computeSdOverlayGeometry, formatTimestampTick } from '../lib/sdOverlayGeometry';
 import { type ThemeMode } from './types';
+
+type OverlayTf = '15M' | '5M' | '1M' | '4H';
 
 interface FiveMinSdOverlayChartProps {
   symbol: string;
   shortSymbol: string;
   timeframe: string;
   candles: Candle[];
+  candlesByTf?: Partial<Record<OverlayTf, Candle[]>>;
+  dossiersByTf?: Partial<Record<OverlayTf, TimeframeIctDossier | null>>;
   analysis: IctSetupAnalysis | null;
   dossier: TimeframeIctDossier | null;
+  fourHourPo3?: FourHourPo3Analysis | null;
+  coupledMtf?: Coupled15m5m1mAnalysis | null;
   source: string;
   precision: number;
   loading?: boolean;
@@ -40,8 +50,12 @@ export function FiveMinSdOverlayChart({
   shortSymbol,
   timeframe,
   candles,
+  candlesByTf,
+  dossiersByTf,
   analysis,
   dossier,
+  fourHourPo3 = null,
+  coupledMtf = null,
   source,
   precision,
   loading = false,
@@ -51,25 +65,115 @@ export function FiveMinSdOverlayChart({
   onSyncReal5m,
 }: FiveMinSdOverlayChartProps) {
   const [viewMode, setViewMode] = useState<'candles' | 'terminal'>('candles');
+  const [selectedTf, setSelectedTf] = useState<OverlayTf>('5M');
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [hoverY, setHoverY] = useState<number | null>(null);
+
+  const displayedCandles = useMemo(() => {
+    const tfCandles = candlesByTf?.[selectedTf];
+    if (tfCandles && tfCandles.length >= 3) return tfCandles;
+    if (selectedTf === '5M') return candles;
+    return candles;
+  }, [candles, candlesByTf, selectedTf]);
+
+  const displayedDossier = useMemo(() => {
+    if (selectedTf === '5M') return dossiersByTf?.['5M'] ?? dossier;
+    return dossiersByTf?.[selectedTf] ?? null;
+  }, [dossier, dossiersByTf, selectedTf]);
+
+  const displayedAnalysis = useMemo<IctSetupAnalysis | null>(() => {
+    if (selectedTf === '4H' && fourHourPo3?.ok) {
+      const sd4 = fourHourPo3.dexterSd4h;
+      return {
+        ok: true,
+        symbol: shortSymbol,
+        timeframe: '4H',
+        sessionKillzone: analysis?.sessionKillzone ?? '4H PO3 Cycle',
+        htfBias: fourHourPo3.bias === 'BULLISH' ? 'BULLISH' : fourHourPo3.bias === 'BEARISH' ? 'BEARISH' : 'NO_TRADE_WAIT',
+        ltfBias: fourHourPo3.bias === 'BULLISH' ? 'BULLISH' : fourHourPo3.bias === 'BEARISH' ? 'BEARISH' : 'NO_TRADE_WAIT',
+        verdict: fourHourPo3.bias === 'BULLISH' ? 'BULLISH' : fourHourPo3.bias === 'BEARISH' ? 'BEARISH' : 'NO_TRADE_WAIT',
+        ictStages: {
+          liquiditySweep: fourHourPo3.c2SweptC1Side !== 'NONE',
+          displacement: fourHourPo3.activeCandleRole === 'C3_EXPANSION' || fourHourPo3.activeCandleRole === 'C4_EXTENSION',
+          mss: fourHourPo3.c2ClosedInsideC1,
+          fvgOte: Boolean(sd4),
+        },
+        sweep: null,
+        mss: { confirmed: fourHourPo3.c2ClosedInsideC1, brokenLevel: null, breakIndex: null, timestamp: null },
+        activeFvg: null,
+        dexterlabSd: sd4,
+        executionPlan: sd4
+          ? {
+              entry: fourHourPo3.current4hOpen,
+              stopLoss: fourHourPo3.invalidationLevel ?? (fourHourPo3.bias === 'BULLISH' ? sd4.anchorLow : sd4.anchorHigh),
+              tp1Neg1_0Sd: sd4.sdNeg1_0,
+              tp2Neg2_0Sd: sd4.sdNeg2_0,
+              tp2ExtNeg2_5Sd: sd4.sdNeg2_5,
+              runnerNeg4_0Sd: sd4.sdNeg4_0,
+              rrTp1: 1,
+              rrTp2: 2,
+              rrRunner: 4,
+            }
+          : null,
+        confluenceScore: analysis?.confluenceScore ?? 7,
+        invalidation: fourHourPo3.actionDirective,
+      };
+    }
+    if (selectedTf === '1M' && coupledMtf?.executionPlan?.entrySourceTf === '1M') {
+      const ep = coupledMtf.executionPlan;
+      return {
+        ok: true,
+        symbol: shortSymbol,
+        timeframe: '1M',
+        sessionKillzone: coupledMtf.sessionKillzone,
+        htfBias: coupledMtf.bias,
+        ltfBias: coupledMtf.bias,
+        verdict: coupledMtf.bias,
+        ictStages: {
+          liquiditySweep: coupledMtf.ict2022Checklist.liquiditySweepOrPoiTap,
+          displacement: coupledMtf.ict2022Checklist.displacementLeavingFvg,
+          mss: coupledMtf.ict2022Checklist.oneMinMssAndBodyCisd,
+          fvgOte: coupledMtf.ict2022Checklist.retracementIntoFvgOrOte,
+        },
+        sweep: null,
+        mss: { confirmed: coupledMtf.tf1m.mssConfirmed, brokenLevel: coupledMtf.tf1m.mssLevel, breakIndex: null, timestamp: null },
+        activeFvg: coupledMtf.tf1m.activeFvg ?? null,
+        dexterlabSd: coupledMtf.dexterSd5m,
+        executionPlan: {
+          entry: ep.entry,
+          stopLoss: ep.stopLoss,
+          tp1Neg1_0Sd: ep.tp1Neg1_0Sd,
+          tp2Neg2_0Sd: ep.tp2Neg2_0Sd,
+          tp2ExtNeg2_5Sd: ep.tp2ExtNeg2_5Sd,
+          runnerNeg4_0Sd: ep.runnerNeg4_0Sd,
+          rrTp1: ep.rrTp1,
+          rrTp2: ep.rrTp2,
+          rrRunner: ep.rrRunner,
+        },
+        confluenceScore: coupledMtf.confluenceScore,
+        invalidation: coupledMtf.invalidation,
+      };
+    }
+    return analysis;
+  }, [analysis, coupledMtf, fourHourPo3, selectedTf, shortSymbol]);
 
   const geom = useMemo(
     () =>
       computeSdOverlayGeometry({
-        candles,
-        analysis,
-        dossier,
+        candles: displayedCandles,
+        analysis: displayedAnalysis,
+        dossier: displayedDossier,
+        fourHourOpen: fourHourPo3?.ok ? fourHourPo3.current4hOpen : null,
         precision,
       }),
-    [candles, analysis, dossier, precision],
+    [displayedCandles, displayedAnalysis, displayedDossier, fourHourPo3, precision],
   );
 
   const activeCandle = useMemo(() => {
-    if (candles.length === 0) return null;
-    if (hoverIdx !== null && candles[hoverIdx]) return candles[hoverIdx];
-    return candles[candles.length - 1];
-  }, [candles, hoverIdx]);
+    if (displayedCandles.length === 0) return null;
+    if (hoverIdx !== null && displayedCandles[hoverIdx]) return displayedCandles[hoverIdx];
+    return displayedCandles[displayedCandles.length - 1];
+  }, [displayedCandles, hoverIdx]);
 
   const activeCandleRect = useMemo(() => {
     if (geom.candleRects.length === 0) return null;
@@ -77,30 +181,37 @@ export function FiveMinSdOverlayChart({
     return null;
   }, [geom.candleRects, hoverIdx]);
 
+  const tvIntervalCode =
+    selectedTf === '4H' ? '240' : selectedTf === '15M' ? '15' : selectedTf === '1M' ? '1' : '5';
+
   const terminal5mUrl = useMemo(() => {
     if (isWeltradeSymbol(symbol)) {
       return buildWeltradeEmbedUrl({
         symbol,
-        interval: '5',
+        interval: tvIntervalCode,
         theme: themeMode,
         lang: 'en',
       });
     }
     return buildTradingViewEmbedUrl({
       symbol,
-      interval: '5',
+      interval: tvIntervalCode,
       theme: themeMode,
       timezone: 'America/New_York',
       hideSideToolbar: true,
     });
-  }, [symbol, themeMode]);
+  }, [symbol, themeMode, tvIntervalCode]);
 
-  function handleSvgMouseMove(e: MouseEvent<SVGSVGElement>) {
+  function updatePointerFromClientCoords(
+    clientX: number,
+    clientY: number,
+    svgElement: SVGSVGElement,
+  ) {
     if (geom.candleRects.length === 0) return;
-    const svgRect = e.currentTarget.getBoundingClientRect();
+    const svgRect = svgElement.getBoundingClientRect();
     if (!svgRect.width || !svgRect.height) return;
-    const svgX = ((e.clientX - svgRect.left) / svgRect.width) * geom.width;
-    const svgY = ((e.clientY - svgRect.top) / svgRect.height) * geom.height;
+    const svgX = ((clientX - svgRect.left) / svgRect.width) * geom.width;
+    const svgY = ((clientY - svgRect.top) / svgRect.height) * geom.height;
 
     if (svgX < geom.padLeft || svgX > geom.plotRight) {
       setHoverIdx(null);
@@ -119,6 +230,16 @@ export function FiveMinSdOverlayChart({
     }
     setHoverIdx(nearestIdx);
     setHoverY(Math.max(geom.padTop, Math.min(geom.plotBottom, svgY)));
+  }
+
+  function handleSvgMouseMove(e: MouseEvent<SVGSVGElement>) {
+    updatePointerFromClientCoords(e.clientX, e.clientY, e.currentTarget);
+  }
+
+  function handleSvgTouch(e: TouchEvent<SVGSVGElement>) {
+    const touch = e.touches[0];
+    if (!touch) return;
+    updatePointerFromClientCoords(touch.clientX, touch.clientY, e.currentTarget);
   }
 
   function handleSvgMouseLeave() {
@@ -142,15 +263,18 @@ export function FiveMinSdOverlayChart({
 
   const hoverPrice = hoverY !== null ? geom.priceOfY(hoverY) : null;
   const sourceLabel =
-    candles.length === 0
+    displayedCandles.length === 0
       ? liveQuote?.ok
         ? 'LIVE WS QUOTE'
         : loading
           ? 'SYNCING...'
-          : 'AWAITING 5M BARS'
+          : `AWAITING ${selectedTf} BARS`
       : source === 'sample'
         ? 'QUANT SAMPLE'
-        : `LIVE 5M · ${source.toUpperCase()}`;
+        : `LIVE ${selectedTf} · ${source.toUpperCase()}`;
+
+  const usingFallback5m =
+    selectedTf !== '5M' && (!candlesByTf?.[selectedTf] || (candlesByTf[selectedTf]?.length ?? 0) < 3) && candles.length > 0;
 
   return (
     <section
@@ -161,7 +285,7 @@ export function FiveMinSdOverlayChart({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <h3 className="font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
-            {shortSymbol} ({timeframe}) Price Delivery &amp; SD Projection Overlay
+            {shortSymbol} ({selectedTf}) Price Delivery &amp; SD Projection Overlay
           </h3>
           <span
             data-testid="five-min-source-badge"
@@ -171,11 +295,44 @@ export function FiveMinSdOverlayChart({
                 : 'bg-emerald-500/10 border-emerald-500/35 text-[#2A8556] dark:text-[#5DBE8A]'
             }`}
           >
-            {sourceLabel} ({candles.length} bars)
+            {usingFallback5m ? `5M FALLBACK (${displayedCandles.length} bars)` : `${sourceLabel} (${displayedCandles.length} bars)`}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* Coupled Timeframe Switcher (15M HTF -> 5M Structure -> 1M Sniper -> 4H PO3) */}
+          <div
+            data-testid="overlay-tf-switcher"
+            className="ac-segmented inline-flex p-0.5 rounded-xl text-[11px] font-mono"
+            role="group"
+            aria-label="Overlay timeframe switcher"
+          >
+            {(['15M', '5M', '1M', '4H'] as const).map((tfOpt) => {
+              const hasRealBars = tfOpt === '5M' ? candles.length >= 3 : (candlesByTf?.[tfOpt]?.length ?? 0) >= 3;
+              return (
+                <button
+                  key={tfOpt}
+                  type="button"
+                  data-testid={`overlay-tf-btn-${tfOpt}`}
+                  onClick={() => {
+                    setSelectedTf(tfOpt);
+                    setHoverIdx(null);
+                    setHoverY(null);
+                  }}
+                  className={`px-2 py-1 rounded-lg cursor-pointer transition-colors ${
+                    selectedTf === tfOpt
+                      ? 'ac-segmented-item-active font-semibold'
+                      : hasRealBars
+                        ? 'text-[#353C38] dark:text-[#CBD3CE]'
+                        : 'text-[#646D67]/60 dark:text-[#8E9892]/60'
+                  }`}
+                >
+                  {tfOpt}
+                </button>
+              );
+            })}
+          </div>
+
           <div className="ac-segmented inline-flex p-0.5 rounded-xl text-[11px] font-mono">
             <button
               type="button"
@@ -197,7 +354,7 @@ export function FiveMinSdOverlayChart({
                   : 'text-[#646D67] dark:text-[#8E9892]'
               }`}
             >
-              Live Terminal 5M
+              Live Terminal {selectedTf}
             </button>
           </div>
 
@@ -210,18 +367,18 @@ export function FiveMinSdOverlayChart({
               className="ac-glass-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[11px] font-mono cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
-              {loading ? 'Syncing...' : 'Sync 5M'}
+              {loading ? 'Syncing...' : 'Sync MTF'}
             </button>
           )}
 
-          {analysis && (
+          {displayedAnalysis && (
             <span className="inline-flex items-center gap-1.5 font-mono text-[#2A8556] dark:text-[#5DBE8A]">
-              {analysis.verdict === 'BULLISH' ? (
+              {displayedAnalysis.verdict === 'BULLISH' ? (
                 <TrendingUp className="w-3.5 h-3.5 text-emerald-500" aria-hidden="true" />
               ) : (
                 <TrendingDown className="w-3.5 h-3.5 text-rose-500" aria-hidden="true" />
               )}
-              {analysis.verdict} · {analysis.confluenceScore}/10
+              {displayedAnalysis.verdict} · {displayedAnalysis.confluenceScore}/10
             </span>
           )}
         </div>
@@ -232,22 +389,22 @@ export function FiveMinSdOverlayChart({
           <iframe
             key={
               isWeltradeSymbol(symbol)
-                ? `wt-5m-${extractWeltradeCode(symbol)}-${themeMode}`
-                : `tv-5m-${symbol}-${themeMode}`
+                ? `wt-${selectedTf}-${extractWeltradeCode(symbol)}-${themeMode}`
+                : `tv-${selectedTf}-${symbol}-${themeMode}`
             }
-            title={`${shortSymbol} Live 5M Terminal`}
+            title={`${shortSymbol} Live ${selectedTf} Terminal`}
             src={terminal5mUrl}
-            className="w-full h-[360px] border-0"
+            className="w-full h-[290px] sm:h-[360px] border-0"
             allowFullScreen
           />
         </div>
-      ) : candles.length === 0 ? (
+      ) : displayedCandles.length === 0 ? (
         <div
           data-testid="five-min-empty-state"
           className="rounded-xl bg-[#070b12] border border-black/15 dark:border-white/10 p-6 min-h-[260px] flex flex-col items-center justify-center text-center space-y-3"
         >
           <div className="text-xs font-mono text-sky-300 uppercase tracking-wider">
-            {shortSymbol} ({timeframe}) {loading ? 'Syncing Real 5M Data...' : 'Awaiting Real 5M OHLC Bars'}
+            {shortSymbol} ({selectedTf || timeframe}) {loading ? 'Syncing Real Multi-TF Data...' : 'Awaiting Real OHLC Bars'}
           </div>
           {liveQuote?.ok && typeof liveQuote.mid === 'number' && (
             <div className="px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/35 text-xs font-mono text-emerald-300 tabular-nums">
@@ -320,11 +477,11 @@ export function FiveMinSdOverlayChart({
                 </span>
               </div>
 
-              {dossier && (
+              {displayedDossier && (
                 <div className="text-slate-400">
-                  PO3: <span className="text-cyan-300">{dossier.po3Phase}</span> · Zone:{' '}
+                  PO3: <span className="text-cyan-300">{displayedDossier.po3Phase}</span> · Zone:{' '}
                   <span className="text-amber-300">
-                    {dossier.metrics.zoneLabel} ({dossier.metrics.positionInRangePct}%)
+                    {displayedDossier.metrics.zoneLabel} ({displayedDossier.metrics.positionInRangePct}%)
                   </span>
                 </div>
               )}
@@ -332,13 +489,17 @@ export function FiveMinSdOverlayChart({
           )}
 
           {/* Real 5M Candlestick + ICT/DexterLab SVG Canvas */}
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto scrollbar-thin">
             <svg
               data-testid="ict-sd-chart"
               viewBox={`0 0 ${geom.width} ${geom.height}`}
               onMouseMove={handleSvgMouseMove}
               onMouseLeave={handleSvgMouseLeave}
-              className="w-full h-[330px] min-w-[600px] select-none cursor-crosshair"
+              onTouchStart={handleSvgTouch}
+              onTouchMove={handleSvgTouch}
+              onTouchEnd={handleSvgMouseLeave}
+              onTouchCancel={handleSvgMouseLeave}
+              className="w-full h-[270px] sm:h-[330px] min-w-[540px] sm:min-w-0 select-none cursor-crosshair"
               role="img"
               aria-label={`${shortSymbol} 5M Candlestick and DexterLab Standard Deviation chart`}
             >
@@ -721,13 +882,171 @@ export function FiveMinSdOverlayChart({
               <span className="w-2.5 h-2 rounded-xs bg-sky-400/25 border border-sky-400/60 inline-block" />
               Active OB + MT
             </span>
-            <span className="inline-flex items-center gap-1 text-amber-400">
-              --- Swept BSL/SSL
+            <span className="inline-flex items-center gap-1 text-amber-300">
+              --- 4H Open / Swept
             </span>
             <span className="inline-flex items-center gap-1 text-emerald-400">
-              --- DexterLab -1/-2/-2.5/-4 SD
+              --- DexterLab -1/-1.5/-2/-2.5/-4 SD
             </span>
           </div>
+        </div>
+      )}
+
+      {/* DexterLab 4-Hour Candlestick PO3 Tracker (C1 -> C2 -> C3 -> C4) */}
+      {fourHourPo3?.ok && (
+        <div
+          data-testid="four-hour-po3-card"
+          className="rounded-xl bg-[#0d1421] border border-cyan-500/25 p-3 space-y-2 text-xs font-mono"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Clock className="w-3.5 h-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
+              <span className="font-semibold text-slate-100 uppercase tracking-wider text-[11px]">
+                DexterLab 4H Candlestick PO3 ({fourHourPo3.profile.replace(/_/g, ' ')})
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span className="px-2 py-0.5 rounded border border-cyan-500/35 bg-cyan-500/10 text-cyan-300">
+                {fourHourPo3.activeCandleRole.replace(/_/g, ' ')}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border ${
+                  fourHourPo3.c2ClosedInsideC1
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                }`}
+              >
+                {fourHourPo3.c2ClosedInsideC1 ? 'C2 Closed Inside C1' : 'Awaiting C2 Inside Close'}
+              </span>
+              <span className="px-2 py-0.5 rounded border border-white/15 bg-white/[0.04] text-amber-300 tabular-nums">
+                4H Open {fourHourPo3.current4hOpen.toFixed(precision)}
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] tabular-nums">
+            <div className="rounded-lg bg-black/25 border border-white/10 p-2">
+              <div className="text-[10px] text-slate-400">C1 Reference</div>
+              <div className="text-slate-200 mt-0.5">
+                {fourHourPo3.c1 ? `${fourHourPo3.c1.low} – ${fourHourPo3.c1.high}` : '—'}
+              </div>
+            </div>
+            <div className="rounded-lg bg-black/25 border border-white/10 p-2">
+              <div className="text-[10px] text-slate-400">C2 Sweep &amp; Wick</div>
+              <div className="text-slate-200 mt-0.5">
+                {fourHourPo3.c2SweptC1Side.replace(/_/g, ' ')} ({fourHourPo3.c2WickRatioPct}%)
+              </div>
+            </div>
+            <div className="rounded-lg bg-black/25 border border-white/10 p-2">
+              <div className="text-[10px] text-slate-400">4H SD Zone Now</div>
+              <div className="text-cyan-300 mt-0.5 leading-snug break-words" title={fourHourPo3.currentSdZone}>
+                {fourHourPo3.currentSdZone.replace(/_/g, ' ')}
+              </div>
+            </div>
+            <div className="rounded-lg bg-black/25 border border-white/10 p-2">
+              <div className="text-[10px] text-slate-400">4H SD Targets (-1.5 / -2.0 / -2.5)</div>
+              <div className="text-emerald-300 mt-0.5 leading-snug break-words">
+                {fourHourPo3.dexterSd4h
+                  ? `${fourHourPo3.dexterSd4h.sdNeg1_5} / ${fourHourPo3.dexterSd4h.sdNeg2_0} / ${fourHourPo3.dexterSd4h.sdNeg2_5}`
+                  : '—'}
+              </div>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-slate-300 leading-relaxed">{fourHourPo3.actionDirective}</p>
+        </div>
+      )}
+
+      {/* Coupled 15M (HTF) -> 5M (Structure) -> 1M (Sniper Execution) ICT 2022 Alignment Strip */}
+      {coupledMtf?.ok && (
+        <div
+          data-testid="coupled-15m-5m-1m-strip"
+          className="rounded-xl bg-[#0d1421] border border-white/15 p-3 space-y-2.5 text-xs font-mono"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span className="font-semibold text-slate-100 uppercase tracking-wider text-[11px]">
+                Coupled 15M → 5M → 1M ICT 2022 Alignment
+              </span>
+            </div>
+            <span
+              data-testid="coupled-alignment-badge"
+              className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg border text-[10px] font-semibold ${
+                coupledMtf.alignmentState === 'FULL_TRIPLE_ALIGNMENT'
+                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-300'
+                  : coupledMtf.alignmentState === 'HTF_LTF_PULLBACK_SYNC'
+                    ? 'border-cyan-500/45 bg-cyan-500/15 text-cyan-200'
+                    : coupledMtf.alignmentState === 'CONFIRMING_WAIT_1M_MSS'
+                      ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                      : 'border-rose-500/45 bg-rose-500/15 text-rose-300'
+              }`}
+            >
+              {coupledMtf.alignmentState === 'FULL_TRIPLE_ALIGNMENT' ? (
+                <CheckCircle2 className="w-3 h-3" aria-hidden="true" />
+              ) : (
+                <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+              )}
+              {coupledMtf.alignmentState.replace(/_/g, ' ')} · {coupledMtf.confluenceScore}/10
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+            {([
+              { gate: coupledMtf.tf15m, role: '15M HTF Anchor & DOL' },
+              { gate: coupledMtf.tf5m, role: '5M Structure & SD' },
+              { gate: coupledMtf.tf1m, role: '1M Sniper Execution' },
+            ] as const).map(({ gate, role }) => (
+              <div
+                key={gate.timeframe}
+                className="rounded-lg bg-black/25 border border-white/10 p-2 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-semibold text-slate-200">{role}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                      gate.bias === 'BULLISH'
+                        ? 'bg-emerald-500/15 text-emerald-300'
+                        : gate.bias === 'BEARISH'
+                          ? 'bg-rose-500/15 text-rose-300'
+                          : 'bg-slate-500/20 text-slate-300'
+                    }`}
+                  >
+                    {gate.available ? gate.bias : 'NO BARS'}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  Zone: <span className="text-amber-300">{gate.zone} ({gate.positionInRangePct}%)</span>
+                </div>
+                <div className="text-[10px] text-slate-400 leading-snug break-words" title={gate.sweepDetail}>
+                  Sweep: <span className={gate.sweepConfirmed ? 'text-emerald-300' : 'text-slate-400'}>{gate.sweepDetail}</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 text-[10px]">
+                  <span className={gate.displacementConfirmed ? 'text-emerald-300' : 'text-slate-500'}>
+                    Disp:{gate.displacementConfirmed ? 'YES' : 'NO'}
+                  </span>
+                  <span className={gate.mssConfirmed ? 'text-emerald-300' : 'text-slate-500'}>
+                    MSS:{gate.mssConfirmed ? 'YES' : 'NO'}
+                  </span>
+                  <span className={gate.cisdConfirmed ? 'text-cyan-300' : 'text-slate-500'}>
+                    CISD:{gate.cisdConfirmed ? gate.cisdDirection : 'NO'}
+                  </span>
+                </div>
+                <div className="text-[10px] text-cyan-300 leading-snug break-words" title={gate.poiLabel}>
+                  POI: {gate.poiLabel}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <p className="text-[11px] text-slate-200 leading-relaxed">{coupledMtf.honestSummary}</p>
+          {(coupledMtf.conflictReasons.length > 0 || coupledMtf.unmetGates.length > 0) && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200 space-y-0.5">
+              {[...coupledMtf.conflictReasons, ...coupledMtf.unmetGates].slice(0, 3).map((note, idx) => (
+                <div key={idx}>• {note}</div>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </section>

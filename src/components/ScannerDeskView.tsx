@@ -2,19 +2,27 @@ import { FormEvent, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
+  CalendarClock,
+  GitBranch,
   Pause,
   Play,
   Radar,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   TrendingDown,
   TrendingUp,
   Unlock,
   XCircle,
 } from 'lucide-react';
 import { ScannerAssetSnapshot } from '../lib/backtestEngine';
+import type { LiveSweepAlertBanner, LiveTickQuote } from '../hooks/useHudLiveStream';
+import { formatMacroCountdown, type MacroCalendarEvent } from '../lib/macroCalendar';
 import { NonCustodialReadinessSection } from './NonCustodialReadinessSection';
 import { RiskAllocationDonut } from './OverviewPulseCharts';
+import { PropCompliancePanel } from './PropCompliancePanel';
+import { SectionGuidePanel } from './SectionGuidePanel';
+import { SmartMoneyRadarSection } from './SmartMoneyRadarSection';
 import {
   BrokerAdapterEnvStatus,
   BrokerAdapterId,
@@ -28,6 +36,9 @@ interface ScannerDeskViewProps {
   activeWorkspace: TradingWorkspace | null;
   capitalMetrics: WorkspaceCapitalMetrics | null;
   brokerEnvStatus: BrokerAdapterEnvStatus[];
+  sseConnected?: boolean;
+  liveTicksBySymbol?: Record<string, LiveTickQuote>;
+  latestSweepAlert?: LiveSweepAlertBanner | null;
   onRefreshWorkspaceState: () => Promise<void>;
   onOpenAssetInIctDesk: (symbol: string) => void;
   onToggleReadinessStep: (stepId: ReadinessStepState['id']) => Promise<void>;
@@ -43,6 +54,9 @@ export function ScannerDeskView({
   activeWorkspace,
   capitalMetrics,
   brokerEnvStatus,
+  sseConnected = false,
+  liveTicksBySymbol = {},
+  latestSweepAlert = null,
   onRefreshWorkspaceState,
   onOpenAssetInIctDesk,
   onToggleReadinessStep,
@@ -54,16 +68,26 @@ export function ScannerDeskView({
   const [scanning, setScanning] = useState(false);
   const [syncingPrices, setSyncingPrices] = useState(false);
   const [runningCycle, setRunningCycle] = useState(false);
+  const [updatingGuards, setUpdatingGuards] = useState(false);
+  const [fallbackMacroEvents, setFallbackMacroEvents] = useState<MacroCalendarEvent[]>([]);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Quick manual paper ticket
+  // Quick manual paper / guarded live ticket
   const [manualSymbol, setManualSymbol] = useState('CAPITALCOM:US100');
   const [manualSide, setManualSide] = useState<'LONG' | 'SHORT'>('LONG');
   const [manualEntry, setManualEntry] = useState('');
   const [manualSl, setManualSl] = useState('');
   const [manualTp1, setManualTp1] = useState('');
   const [manualTp2, setManualTp2] = useState('');
+  const [operatorConfirmedLive, setOperatorConfirmedLive] = useState(false);
   const [submittingOrder, setSubmittingOrder] = useState(false);
+
+  const liveRoutingEligible = Boolean(
+    activeWorkspace &&
+      !activeWorkspace.brokerGuard.lockedToPaperOnly &&
+      activeWorkspace.brokerGuard.orderRoutingEnabled &&
+      activeWorkspace.brokerGuard.adapter !== 'PAPER_ONLY',
+  );
 
   async function runScan(refresh = false, tf = scanTf) {
     setScanning(true);
@@ -84,34 +108,78 @@ export function ScannerDeskView({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scanTf]);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/macro-calendar')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; feed?: { upcomingHighImpact?: MacroCalendarEvent[] } } | null) => {
+        if (active && data?.ok && Array.isArray(data.feed?.upcomingHighImpact)) {
+          setFallbackMacroEvents(data.feed.upcomingHighImpact);
+        }
+      })
+      .catch(() => {
+        // Resilient if calendar network unavailable
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleToggleQuantGuard(payload: {
+    correlationGuardMode?: 'SINGLE_PER_CLUSTER' | 'SPLIT_RISK';
+    macroBlackoutPauseEnabled?: boolean;
+  }) {
+    if (updatingGuards) return;
+    setUpdatingGuards(true);
+    try {
+      const resp = await fetch('/api/workspaces/quant-guards', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        await onRefreshWorkspaceState();
+        setFeedback('Updated Correlation Cluster & Macro Blackout firewall settings.');
+      } else {
+        setFeedback(data.error ?? 'Failed to update guard settings.');
+      }
+    } finally {
+      setUpdatingGuards(false);
+    }
+  }
+
   async function handleStageFromScanner(asset: ScannerAssetSnapshot) {
     if (asset.entry === null || asset.stopLoss === null || asset.tp1 === null || asset.tp2 === null) {
       setFeedback(`No clean POI entry levels derived for ${asset.label} yet — inspect chart in ICT Desk.`);
       return;
     }
-    const resp = await fetch('/api/paper-desk/open', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        symbol: asset.symbol,
-        side: asset.bias === 'BEARISH' ? 'SHORT' : 'LONG',
-        entryPrice: asset.entry,
-        stopLoss: asset.stopLoss,
-        tp1: asset.tp1,
-        tp2: asset.tp2,
-        confluenceScore: asset.score,
-        source: 'SCANNER_SIGNAL',
-        killzone: asset.killzone,
-        rationale: `${asset.poiZone} | ${asset.smtDetail}`,
-      }),
-    });
-    const data = await resp.json();
-    if (resp.ok && data.ok) {
-      setFeedback(`Staged Paper ${asset.bias === 'BEARISH' ? 'SHORT' : 'LONG'} ${asset.label} @ ${asset.entry}`);
-      await onRefreshWorkspaceState();
-    } else {
-      setFeedback(data.error ?? 'Could not open paper position.');
-    }
+      const resp = await fetch('/api/paper-desk/open', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: asset.symbol,
+          side: asset.bias === 'BEARISH' ? 'SHORT' : 'LONG',
+          entryPrice: asset.entry,
+          stopLoss: asset.stopLoss,
+          tp1: asset.tp1,
+          tp2: asset.tp2,
+          confluenceScore: asset.score,
+          source: 'SCANNER_SIGNAL',
+          killzone: asset.killzone,
+          rationale: `${asset.poiZone} | ${asset.smtDetail}`,
+          routeToLiveBroker: liveRoutingEligible && operatorConfirmedLive,
+          operatorConfirmed: operatorConfirmedLive,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        const brokerNote = data.brokerExecution?.detail ? ` · ${data.brokerExecution.detail}` : '';
+        setFeedback(`Staged Paper ${asset.bias === 'BEARISH' ? 'SHORT' : 'LONG'} ${asset.label} @ ${asset.entry}${brokerNote}`);
+        await onRefreshWorkspaceState();
+      } else {
+        setFeedback(data.error ?? 'Could not open paper position.');
+      }
   }
 
   async function handleManualOrderSubmit(e: FormEvent) {
@@ -137,11 +205,14 @@ export function ScannerDeskView({
           tp2,
           source: 'MANUAL',
           rationale: 'Operator staged ticket from Paper Desk',
+          routeToLiveBroker: liveRoutingEligible && operatorConfirmedLive,
+          operatorConfirmed: operatorConfirmedLive,
         }),
       });
       const data = await resp.json();
       if (resp.ok && data.ok) {
-        setFeedback(`Opened Paper ${manualSide} ${manualSymbol} @ ${entry}`);
+        const brokerNote = data.brokerExecution?.detail ? ` · ${data.brokerExecution.detail}` : '';
+        setFeedback(`Opened Paper ${manualSide} ${manualSymbol} @ ${entry}${brokerNote}`);
         await onRefreshWorkspaceState();
       } else {
         setFeedback(data.error ?? 'Order rejected.');
@@ -256,7 +327,7 @@ export function ScannerDeskView({
             className="ac-glass-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${scanning ? 'animate-spin' : ''}`} aria-hidden="true" />
-            {scanning ? 'Scanning 8 Assets...' : 'Live Scan'}
+            {scanning ? `Scanning ${scanData?.assets.length ?? 'All'} Assets...` : 'Live Scan'}
           </button>
 
           <button
@@ -270,6 +341,37 @@ export function ScannerDeskView({
           </button>
         </div>
       </div>
+
+      <SectionGuidePanel sectionId="scanner" />
+
+      <SmartMoneyRadarSection
+        onOpenAssetInIctDesk={onOpenAssetInIctDesk}
+        liveTicksBySymbol={liveTicksBySymbol}
+        latestSweepAlert={latestSweepAlert}
+      />
+
+      {latestSweepAlert && (
+        <div
+          data-testid="live-sweep-alert-banner"
+          className="rounded-2xl px-4 py-3 bg-[#5DBE8A]/12 border border-[#5DBE8A]/40 flex flex-wrap items-center justify-between gap-3 text-xs font-mono"
+        >
+          <div className="space-y-0.5">
+            <div className="font-semibold text-[#2A8556] dark:text-[#5DBE8A]">
+              LIVE KILLZONE SWEEP · {latestSweepAlert.label} ({latestSweepAlert.score}/10 {latestSweepAlert.bias})
+            </div>
+            <div className="text-[#161B18] dark:text-[#E8ECE9]">
+              {latestSweepAlert.sweepStatus} @ {latestSweepAlert.sweptLevel ?? 'POI'} · {latestSweepAlert.poiZone}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenAssetInIctDesk(latestSweepAlert.symbol)}
+            className="ac-primary-btn px-3 py-1.5 rounded-full text-[11px] font-medium cursor-pointer"
+          >
+            Inspect in ICT Desk
+          </button>
+        </div>
+      )}
 
       {feedback && (
         <div role="status" className="ac-surface rounded-xl px-4 py-2.5 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
@@ -302,7 +404,126 @@ export function ScannerDeskView({
         </div>
       )}
 
-      {/* 8-Asset Killzone Matrix */}
+      {/* Live Red-Folder Macro Calendar & Correlation Exposure Guard Controls */}
+      <section
+        data-testid="macro-calendar-guard-strip"
+        className="ac-surface rounded-2xl p-4 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CalendarClock className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+            <div>
+              <h2 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                Red-Folder Macro Calendar &amp; Exposure Firewall
+              </h2>
+              <p className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
+                Live USD/EUR/GBP high-impact event countdowns (-20m / +15m blackout pause) &amp; correlation cluster guard.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <button
+              type="button"
+              disabled={updatingGuards}
+              data-testid="toggle-cluster-guard-btn"
+              onClick={() =>
+                void handleToggleQuantGuard({
+                  correlationGuardMode:
+                    activeWorkspace?.correlationGuardMode === 'SPLIT_RISK'
+                      ? 'SINGLE_PER_CLUSTER'
+                      : 'SPLIT_RISK',
+                })
+              }
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg cursor-pointer"
+            >
+              <GitBranch className="w-3.5 h-3.5 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              Cluster Guard: {activeWorkspace?.correlationGuardMode === 'SPLIT_RISK' ? 'SPLIT_RISK (0.5%)' : 'SINGLE_PER_CLUSTER'}
+            </button>
+
+            <button
+              type="button"
+              disabled={updatingGuards}
+              data-testid="toggle-macro-blackout-btn"
+              onClick={() =>
+                void handleToggleQuantGuard({
+                  macroBlackoutPauseEnabled: !(activeWorkspace?.macroBlackoutPauseEnabled !== false),
+                })
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border cursor-pointer ${
+                activeWorkspace?.macroBlackoutPauseEnabled !== false
+                  ? 'bg-[#5DBE8A]/18 text-[#2A8556] dark:text-[#5DBE8A] border-[#5DBE8A]/40'
+                  : 'ac-glass-btn text-[#646D67] dark:text-[#8E9892]'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              Macro Pause: {activeWorkspace?.macroBlackoutPauseEnabled !== false ? 'ON' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {(() => {
+          const events = (
+            scanData?.macroCalendar?.upcomingHighImpact ?? fallbackMacroEvents
+          ).slice(0, 4);
+          if (events.length === 0) {
+            return (
+              <div className="ac-surface-muted rounded-xl px-3 py-2 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
+                No upcoming high-impact red-folder macro releases remaining in the current schedule window (synthetics decoupled 24/7).
+              </div>
+            );
+          }
+          const nowMs = Date.now();
+          return (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+              {events.map((ev) => {
+                const deltaMin = (ev.epochMs - nowMs) / 60_000;
+                const isLiveBlackout = deltaMin >= -15 && deltaMin <= 20;
+                const isSoon = deltaMin > 20 && deltaMin <= 90;
+                return (
+                  <div
+                    key={ev.id}
+                    className={`rounded-xl border px-3 py-2 space-y-0.5 ${
+                      isLiveBlackout
+                        ? 'border-rose-500/45 bg-rose-500/10'
+                        : isSoon
+                          ? 'border-amber-500/40 bg-amber-500/[0.08]'
+                          : 'ac-surface-muted border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                        {ev.currency} · HIGH
+                      </span>
+                      <span
+                        className={
+                          isLiveBlackout
+                            ? 'text-rose-500 font-semibold'
+                            : isSoon
+                              ? 'text-amber-500 font-semibold'
+                              : 'text-[#2A8556] dark:text-[#5DBE8A]'
+                        }
+                      >
+                        {formatMacroCountdown(deltaMin)}
+                      </span>
+                    </div>
+                    <div className="text-[#161B18] dark:text-[#E8ECE9] truncate">{ev.title}</div>
+                    {(ev.forecast || ev.previous) && (
+                      <div className="text-[10px] text-[#646D67] dark:text-[#8E9892]">
+                        {ev.forecast ? `Fcst ${ev.forecast}` : ''}
+                        {ev.forecast && ev.previous ? ' · ' : ''}
+                        {ev.previous ? `Prev ${ev.previous}` : ''}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          );
+        })()}
+      </section>
+
+      {/* Multi-Asset Killzone Matrix */}
       <section className="ac-surface rounded-2xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -337,21 +558,43 @@ export function ScannerDeskView({
               {(scanData?.assets ?? []).map((asset) => {
                 const isBull = asset.bias === 'BULLISH';
                 const isBear = asset.bias === 'BEARISH';
+                const macroAssess = scanData?.macroCalendar?.assessmentsBySymbol?.[asset.symbol];
                 return (
                   <tr key={asset.symbol} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.02]">
                     <td className="py-3 pr-2">
-                      <div className="font-semibold text-[#161B18] dark:text-[#E8ECE9]">{asset.label}</div>
+                      <div className="flex items-center gap-1.5 font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                        <span>{asset.label}</span>
+                        {asset.isCustomTracked && (
+                          <span className="px-1.5 py-0.2 rounded border border-teal-500/35 text-[9px] text-teal-700 dark:text-cyan-300">
+                            RADAR
+                          </span>
+                        )}
+                        {macroAssess?.inBlackout && (
+                          <span className="px-1.5 py-0.2 rounded border border-rose-500/40 text-[9px] text-rose-500">
+                            NEWS BLACKOUT
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] text-[#646D67] dark:text-[#8E9892]">
                         {asset.source.toUpperCase()} · {asset.po3Phase}
+                        {asset.correlationCluster ? ` · ${asset.correlationCluster}` : ''}
                       </div>
                     </td>
                     <td className="py-3 text-right">
                       <div className="text-[#161B18] dark:text-[#E8ECE9]">
-                        {asset.lastPrice !== null ? asset.lastPrice.toFixed(asset.precision) : '—'}
+                        {(liveTicksBySymbol[asset.symbol]?.price ?? asset.lastPrice) !== null
+                          ? (liveTicksBySymbol[asset.symbol]?.price ?? asset.lastPrice)!.toFixed(asset.precision)
+                          : '—'}
                       </div>
-                      <div className={`text-[10px] ${asset.changePct >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}`}>
-                        {asset.changePct >= 0 ? '+' : ''}
-                        {asset.changePct.toFixed(2)}%
+                      <div
+                        className={`text-[10px] ${
+                          (liveTicksBySymbol[asset.symbol]?.changePct ?? asset.changePct) >= 0
+                            ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                            : 'text-rose-500'
+                        }`}
+                      >
+                        {(liveTicksBySymbol[asset.symbol]?.changePct ?? asset.changePct) >= 0 ? '+' : ''}
+                        {(liveTicksBySymbol[asset.symbol]?.changePct ?? asset.changePct).toFixed(2)}%
                       </div>
                     </td>
                     <td className="py-3 text-center">
@@ -366,6 +609,16 @@ export function ScannerDeskView({
                       >
                         {asset.score.toFixed(1)}/10
                       </span>
+                      {asset.matrixWeightApplied && asset.matrixWeightApplied.delta !== 0 && (
+                        <div
+                          title={asset.matrixWeightApplied.rationale}
+                          className="text-[10px] text-[#646D67] dark:text-[#8E9892]"
+                        >
+                          Matrix {asset.matrixWeightApplied.delta > 0
+                            ? `+${asset.matrixWeightApplied.delta.toFixed(2)}`
+                            : asset.matrixWeightApplied.delta.toFixed(2)}
+                        </div>
+                      )}
                     </td>
                     <td className="py-3 pl-3">
                       <div className="inline-flex items-center gap-1">
@@ -379,14 +632,14 @@ export function ScannerDeskView({
                         {asset.sweepStatus} {asset.sweptLevel ? `@ ${asset.sweptLevel}` : ''}
                       </div>
                     </td>
-                    <td className="py-3 max-w-[210px]">
+                    <td className="py-3 pr-4 max-w-[210px]">
                       <div className="text-[#161B18] dark:text-[#E8ECE9] truncate">{asset.poiZone}</div>
                       <div className="text-[10px] text-[#646D67] dark:text-[#8E9892]">
                         {asset.fvgOteProximityPct !== null ? `${asset.fvgOteProximityPct}% away` : '—'}
                         {asset.rrTp2 !== null ? ` · ${asset.rrTp2}R` : ''}
                       </div>
                     </td>
-                    <td className="py-3 max-w-[210px]">
+                    <td className="py-3 pr-4 max-w-[210px]">
                       <div
                         className={`truncate ${
                           asset.smtStatus.startsWith('CONFIRMED')
@@ -429,14 +682,31 @@ export function ScannerDeskView({
         </div>
       </section>
 
+      <PropCompliancePanel
+        activeWorkspace={activeWorkspace}
+        capitalMetrics={capitalMetrics}
+        onUpdated={onRefreshWorkspaceState}
+      />
+
       {/* 03 / ROTATE: Live Paper Positions, Allocation Donut & Cooldown Controls */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         <section className="lg:col-span-8 ac-surface rounded-2xl p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
-                03 / ROTATE · Live Paper Execution Desk ({openPositions.length} Open)
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                  03 / ROTATE · Live Paper Execution Desk ({openPositions.length} Open)
+                </h2>
+                <span
+                  className={`text-[10px] font-mono px-2 py-0.5 rounded-full border ${
+                    sseConnected
+                      ? 'border-[#5DBE8A]/40 bg-[#5DBE8A]/12 text-[#2A8556] dark:text-[#5DBE8A]'
+                      : 'border-amber-500/35 text-amber-500'
+                  }`}
+                >
+                  {sseConnected ? 'SSE STREAM LIVE' : 'HTTP SYNC'}
+                </span>
+              </div>
               <p className="text-xs text-[#646D67] dark:text-[#8E9892]">
                 Auto-moves SL to Breakeven at -1.0 SD (TP1) and syncs TP2/SL closures straight into your Learning Journal.
               </p>
@@ -479,17 +749,37 @@ export function ScannerDeskView({
 
           {openPositions.length === 0 ? (
             <div className="ac-surface-muted rounded-xl p-4 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
-              No open paper positions in {activeWorkspace?.name ?? 'workspace'}. Stage one from the 8-asset Scanner above or submit a ticket below.
+              No open paper positions in {activeWorkspace?.name ?? 'workspace'}. Stage one from the Multi-Asset Scanner above or submit a ticket below.
             </div>
           ) : (
             <div className="space-y-2.5">
-              {openPositions.map((pos) => (
+              {openPositions.map((pos) => {
+                const liveMark = liveTicksBySymbol[pos.symbol]?.price ?? pos.markPrice;
+                let liveUnrealizedR = pos.unrealizedR;
+                let liveUnrealizedUsd = pos.unrealizedUsd;
+                if (liveTicksBySymbol[pos.symbol]?.price !== undefined) {
+                  const initialDist = Math.max(Math.abs(pos.entryPrice - pos.initialStopLoss), 1e-9);
+                  const signed = pos.side === 'LONG' ? liveMark - pos.entryPrice : pos.entryPrice - liveMark;
+                  const rawR = signed / initialDist;
+                  const tp1Pct = pos.partialTp1Pct ?? 0;
+                  if (pos.partialTp1Taken && tp1Pct > 0 && tp1Pct < 100) {
+                    const f1 = tp1Pct / 100;
+                    const tp1Signed = pos.side === 'LONG' ? pos.tp1 - pos.entryPrice : pos.entryPrice - pos.tp1;
+                    const tp1R = tp1Signed / initialDist;
+                    liveUnrealizedR = Math.round((tp1R * f1 + rawR * (1 - f1)) * 100) / 100;
+                  } else {
+                    liveUnrealizedR = Math.round(rawR * 100) / 100;
+                  }
+                  liveUnrealizedUsd = Math.round(pos.riskUsd * liveUnrealizedR * 100) / 100;
+                }
+
+                return (
                 <div
                   key={pos.id}
                   className="ac-surface-muted rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums"
                 >
                   <div className="space-y-1">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-[#161B18] dark:text-[#E8ECE9]">{pos.symbol}</span>
                       <span className={pos.side === 'LONG' ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}>
                         {pos.side}
@@ -500,20 +790,37 @@ export function ScannerDeskView({
                       {pos.beMoved && (
                         <span className="text-[#2A8556] dark:text-[#5DBE8A]">· BE SHIELD ACTIVE</span>
                       )}
+                      {pos.partialTp1Taken && (
+                        <span className="text-sky-700 dark:text-sky-300">
+                          · {pos.partialTp1Pct ?? 50}% TP1 BANKED
+                        </span>
+                      )}
+                      {pos.brokerExecution && (
+                        <span
+                          className={
+                            pos.brokerExecution.mode === 'LIVE'
+                              ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                              : 'text-[#646D67] dark:text-[#8E9892]'
+                          }
+                        >
+                          · {pos.brokerExecution.mode} ({pos.brokerExecution.adapter}
+                          {pos.brokerExecution.externalOrderId ? ` #${pos.brokerExecution.externalOrderId}` : ''})
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">
-                      Entry {pos.entryPrice} · Mark {pos.markPrice} · SL {pos.stopLoss} · TP1 {pos.tp1} · TP2 {pos.tp2}
+                      Entry {pos.entryPrice} · Mark {liveMark} · SL {pos.stopLoss} · TP1 {pos.tp1} · TP2 {pos.tp2}
                     </div>
                   </div>
 
                   <div className="flex items-center gap-3">
                     <div className="text-right">
-                      <div className={`font-semibold ${pos.unrealizedR >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}`}>
-                        {pos.unrealizedR >= 0 ? '+' : ''}
-                        {pos.unrealizedR.toFixed(2)}R
+                      <div className={`font-semibold ${liveUnrealizedR >= 0 ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-rose-500'}`}>
+                        {liveUnrealizedR >= 0 ? '+' : ''}
+                        {liveUnrealizedR.toFixed(2)}R
                       </div>
                       <div className="text-[11px] text-[#646D67] dark:text-[#8E9892]">
-                        {pos.unrealizedUsd >= 0 ? '+' : ''}${pos.unrealizedUsd.toFixed(2)}
+                        {liveUnrealizedUsd >= 0 ? '+' : ''}${liveUnrealizedUsd.toFixed(2)}
                       </div>
                     </div>
                     <button
@@ -526,7 +833,8 @@ export function ScannerDeskView({
                     </button>
                   </div>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -605,9 +913,27 @@ export function ScannerDeskView({
               disabled={submittingOrder || !manualEntry || !manualSl}
               className="col-span-2 sm:col-span-2 lg:col-span-2 ac-primary-btn py-1.5 px-3 rounded-full text-xs font-medium cursor-pointer disabled:opacity-40 whitespace-nowrap"
             >
-              Open Paper
+              {liveRoutingEligible && operatorConfirmedLive
+                ? `Route ${activeWorkspace?.brokerGuard.adapter}`
+                : 'Open Paper'}
             </button>
           </form>
+
+          {liveRoutingEligible && (
+            <label
+              data-testid="live-broker-confirm-gate"
+              className="flex items-center gap-2 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] bg-[#5DBE8A]/10 border border-[#5DBE8A]/35 rounded-xl px-3 py-2 cursor-pointer"
+            >
+              <input
+                type="checkbox"
+                checked={operatorConfirmedLive}
+                onChange={(e) => setOperatorConfirmedLive(e.target.checked)}
+              />
+              <span>
+                Confirm Live Non-Custodial Broker Order ({activeWorkspace?.brokerGuard.adapter}) with mandatory Hard Stop Loss &amp; &le;{activeWorkspace?.maxRiskPct.toFixed(2)}% risk cap
+              </span>
+            </label>
+          )}
 
           {closedPositions.length > 0 && (
             <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] space-y-1.5">

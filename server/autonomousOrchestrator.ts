@@ -8,20 +8,50 @@ import {
   type ScannerAssetSnapshot,
   type SelfTrainingEpochReport,
 } from '../src/lib/backtestEngine.ts';
+import { analyzeIct2022Setup, normalizeTradingViewSymbol } from '../src/lib/ictDexter.ts';
 import {
+  evaluateMacroBlackout,
+  type MacroBlackoutAssessment,
+  type MacroCalendarEvent,
+} from '../src/lib/macroCalendar.ts';
+import { reconcileSection10AndDexterLab } from '../src/lib/modelReconciler.ts';
+import { evaluateAutonomousCandidateGate } from '../src/lib/quantGuards.ts';
+import { getAllTrackedWatchlistSpecs, getAssetDossier } from './assetLedger.ts';
+import {
+  computeWorkspaceCapitalMetrics,
   evaluateAllWorkspacesPaperPositions,
+  evaluateWorkspacePropEntryGate,
   getActiveWorkspace,
+  type LiveSymbolEvaluationInput,
   mergeEpochRuleWeightsIntoActiveWorkspace,
   openPaperPositionInWorkspace,
+  readWorkspacesRoot,
 } from './autonomousWorkspaceStore.ts';
 import { synthesizeAutonomousEpochWithGemini } from './geminiService.ts';
+import {
+  broadcastHudEvent,
+  getLiveStreamClientCount,
+  type HudPriceTickItem,
+} from './liveStreamBus.ts';
+import { fetchMacroCalendarSnapshot } from './macroCalendarService.ts';
 import { rememberMemoryFact } from './mark57Memory.ts';
 import {
   fetchExtendedHistoricalCandles,
+  fetchLiveOhlcvCandles,
   scanMultiAssetWatchlist,
 } from './marketDataService.ts';
 import { appendCommand, getDataRoot } from './store.ts';
 import { sendTelegramAlert } from './telegramNotifier.ts';
+import { sendWebPushAlert } from './webPushNotifier.ts';
+
+export interface ScannerMacroCalendarSummary {
+  ok: boolean;
+  source: 'forexfactory_live' | 'unavailable';
+  fetchedAtUtc: string;
+  upcomingHighImpact: MacroCalendarEvent[];
+  assessmentsBySymbol: Record<string, MacroBlackoutAssessment>;
+  error?: string;
+}
 
 export interface AutonomousHubState {
   continuousLoopEnabled: boolean;
@@ -34,6 +64,7 @@ export interface AutonomousHubState {
     timeframe: string;
     topSetup: ScannerAssetSnapshot | null;
     assets: ScannerAssetSnapshot[];
+    macroCalendar?: ScannerMacroCalendarSummary;
   } | null;
   latestBacktest: BacktestResult | null;
   epochHistory: SelfTrainingEpochReport[];
@@ -105,31 +136,79 @@ function appendAutonomousLog(
 
 export async function runLiveWatchlistScan(timeframeSlot = '15M') {
   const activeWs = getActiveWorkspace();
-  const scan = await scanMultiAssetWatchlist(timeframeSlot, activeWs.ruleWeights);
-  const hub = readAutonomousHubState();
-  hub.lastScannerResult = scan;
-  appendAutonomousLog(
-    hub,
-    'SCAN',
-    scan.topSetup
-      ? `Scanned 8 assets (${timeframeSlot}) -> Top setup: ${scan.topSetup.label} ${scan.topSetup.score}/10 (${scan.topSetup.bias})`
-      : `Scanned 8 assets (${timeframeSlot}).`,
-  );
-  writeAutonomousHubState(hub);
+  const extraSpecs = getAllTrackedWatchlistSpecs().filter((s) => s.isCustomTracked);
+  const [scan, macroFeed] = await Promise.all([
+    scanMultiAssetWatchlist(timeframeSlot, activeWs.ruleWeights, extraSpecs, activeWs.trades),
+    fetchMacroCalendarSnapshot(),
+  ]);
 
-  if (scan.topSetup && scan.topSetup.score >= 8 && scan.topSetup.sweepStatus !== 'NONE') {
-    void sendTelegramAlert({
-      category: 'killzoneSweeps',
-      title: `Killzone Sweep: ${scan.topSetup.label}`,
-      lines: [
-        `Score: ${scan.topSetup.score}/10 | Bias: ${scan.topSetup.bias} | Sweep: ${scan.topSetup.sweepStatus} @ ${scan.topSetup.sweptLevel ?? 'n/a'}`,
-        `POI: ${scan.topSetup.poiZone}`,
-        `SMT: ${scan.topSetup.smtDetail}`,
-      ],
+  const assessmentsBySymbol: Record<string, MacroBlackoutAssessment> = {};
+  for (const asset of scan.assets) {
+    assessmentsBySymbol[asset.symbol] = evaluateMacroBlackout({
+      events: macroFeed.events,
+      symbol: asset.symbol,
     });
   }
 
-  return scan;
+  const macroCalendar: ScannerMacroCalendarSummary = {
+    ok: macroFeed.ok,
+    source: macroFeed.source,
+    fetchedAtUtc: macroFeed.fetchedAtUtc,
+    upcomingHighImpact: macroFeed.upcomingHighImpact,
+    assessmentsBySymbol,
+    error: macroFeed.error,
+  };
+
+  const enrichedScan = {
+    ...scan,
+    macroCalendar,
+  };
+
+  const hub = readAutonomousHubState();
+  hub.lastScannerResult = enrichedScan;
+  appendAutonomousLog(
+    hub,
+    'SCAN',
+    enrichedScan.topSetup
+      ? `Scanned ${enrichedScan.assets.length} assets (${timeframeSlot}) -> Top setup: ${enrichedScan.topSetup.label} ${enrichedScan.topSetup.score}/10 (${enrichedScan.topSetup.bias})`
+      : `Scanned ${enrichedScan.assets.length} assets (${timeframeSlot}).`,
+  );
+  writeAutonomousHubState(hub);
+
+  if (
+    enrichedScan.topSetup &&
+    enrichedScan.topSetup.score >= 8 &&
+    enrichedScan.topSetup.sweepStatus !== 'NONE'
+  ) {
+    broadcastHudEvent('radar:sweep', {
+      symbol: enrichedScan.topSetup.symbol,
+      label: enrichedScan.topSetup.label,
+      score: enrichedScan.topSetup.score,
+      bias: enrichedScan.topSetup.bias,
+      sweepStatus: enrichedScan.topSetup.sweepStatus,
+      sweptLevel: enrichedScan.topSetup.sweptLevel,
+      poiZone: enrichedScan.topSetup.poiZone,
+      timestampUtc: enrichedScan.scannedAtUtc,
+    });
+    void sendTelegramAlert({
+      category: 'killzoneSweeps',
+      title: `Killzone Sweep: ${enrichedScan.topSetup.label}`,
+      lines: [
+        `Score: ${enrichedScan.topSetup.score}/10 | Bias: ${enrichedScan.topSetup.bias} | Sweep: ${enrichedScan.topSetup.sweepStatus} @ ${enrichedScan.topSetup.sweptLevel ?? 'n/a'}`,
+        `POI: ${enrichedScan.topSetup.poiZone}`,
+        `SMT: ${enrichedScan.topSetup.smtDetail}`,
+      ],
+    });
+    void sendWebPushAlert({
+      category: 'killzoneSweeps',
+      title: `Killzone Sweep: ${enrichedScan.topSetup.label} (${enrichedScan.topSetup.score}/10)`,
+      body: `${enrichedScan.topSetup.bias} ${enrichedScan.topSetup.sweepStatus} @ ${enrichedScan.topSetup.sweptLevel ?? 'POI'} · ${enrichedScan.topSetup.poiZone}`,
+      tag: `sweep-${enrichedScan.topSetup.symbol}`,
+      url: '/',
+    });
+  }
+
+  return enrichedScan;
 }
 
 export async function runHistoricalBacktestRequest(params: {
@@ -140,6 +219,9 @@ export async function runHistoricalBacktestRequest(params: {
   moveSlToBeAtTp1: boolean;
   killzoneFilter: 'ALL' | 'KILLZONES_ONLY';
   sdTargetLevel: '-1.0' | '-2.0' | '-2.5';
+  spreadBps?: number;
+  slippageBps?: number;
+  partialExitAtTp1Pct?: number;
 }) {
   const activeWs = getActiveWorkspace();
   const history = await fetchExtendedHistoricalCandles(
@@ -160,6 +242,9 @@ export async function runHistoricalBacktestRequest(params: {
     moveSlToBeAtTp1: params.moveSlToBeAtTp1,
     killzoneFilter: params.killzoneFilter,
     sdTargetLevel: params.sdTargetLevel,
+    spreadBps: params.spreadBps,
+    slippageBps: params.slippageBps,
+    partialExitAtTp1Pct: params.partialExitAtTp1Pct,
     ruleWeights: activeWs.ruleWeights,
   };
 
@@ -186,16 +271,19 @@ export async function runAutonomousTrainingEpochNow(params?: {
   barsPerAsset?: number;
 }): Promise<SelfTrainingEpochReport> {
   const activeWs = getActiveWorkspace();
-  const targetSymbols =
-    params?.symbols?.length
-      ? params.symbols
-      : [
-          'CAPITALCOM:US100',
-          'FX:EURUSD',
-          'OANDA:XAUUSD',
-          'BINANCE:BTCUSDT',
-          'DERIV:VOLATILITY_75_INDEX',
-        ];
+  const trackedSymbols = getAllTrackedWatchlistSpecs().map((s) => s.symbol);
+  const defaultTargets = Array.from(
+    new Set([
+      'CAPITALCOM:US100',
+      'FX:EURUSD',
+      'OANDA:XAUUSD',
+      'BINANCE:BTCUSDT',
+      'DERIV:VOLATILITY_75_INDEX',
+      ...trackedSymbols,
+    ]),
+  ).slice(0, 12);
+
+  const targetSymbols = params?.symbols?.length ? params.symbols : defaultTargets;
   const timeframe = params?.timeframe ?? '15M';
   const barsPerAsset = Math.max(120, Math.min(1200, params?.barsPerAsset ?? 500));
 
@@ -258,6 +346,13 @@ export async function runAutonomousTrainingEpochNow(params?: {
       `Best Policy: Confluence >= ${report.bestPolicy.minConfluence}/10 | Target ${report.bestPolicy.sdTargetLevel} SD | BE@TP1=${report.bestPolicy.moveSlToBeAtTp1}`,
     ],
   });
+  void sendWebPushAlert({
+    category: 'trainingEpochs',
+    title: `AI Self-Training Epoch (${report.epochId})`,
+    body: report.bossSummary,
+    tag: `epoch-${report.epochId}`,
+    url: '/',
+  });
 
   return report;
 }
@@ -268,31 +363,78 @@ export async function runAutonomousCycleNow(): Promise<{
   closedCount: number;
 }> {
   const scan = await runLiveWatchlistScan('15M');
-  const pricesBySymbol: Record<string, number> = {};
+  const feedBySymbol: Record<string, LiveSymbolEvaluationInput> = {};
   for (const a of scan.assets) {
     if (a.lastPrice !== null) {
-      pricesBySymbol[a.symbol] = a.lastPrice;
+      feedBySymbol[a.symbol] = { markPrice: a.lastPrice };
     }
   }
 
-  const evalRes = evaluateAllWorkspacesPaperPositions(pricesBySymbol);
+  // Fetch recent 1M (or 5M) OHLCV candles for every OPEN paper position across workspaces for intrabar wick detection
+  const wsRoot = readWorkspacesRoot();
+  const openSymbols = Array.from(
+    new Set(
+      wsRoot.workspaces.flatMap((w) =>
+        w.paperPositions.filter((p) => p.status === 'OPEN').map((p) => p.symbol),
+      ),
+    ),
+  );
+
+  if (openSymbols.length > 0) {
+    await Promise.all(
+      openSymbols.map(async (sym) => {
+        const feed1m = await fetchLiveOhlcvCandles(sym, '1M').catch(() => null);
+        const usable =
+          feed1m && feed1m.ok && feed1m.candles.length > 0
+            ? feed1m
+            : await fetchLiveOhlcvCandles(sym, '5M').catch(() => null);
+        if (usable && usable.ok && usable.metrics) {
+          feedBySymbol[sym] = {
+            markPrice: usable.metrics.lastClose,
+            recentCandles: usable.candles.slice(-24),
+          };
+        }
+      }),
+    );
+  }
+
+  const evalRes = evaluateAllWorkspacesPaperPositions(feedBySymbol);
   const hub = readAutonomousHubState();
   hub.cycleCount += 1;
   hub.lastCycleUtc = new Date().toISOString();
 
+  const latestWs = getActiveWorkspace();
+  const latestMetrics = computeWorkspaceCapitalMetrics(latestWs);
+
   for (const be of evalRes.beEvents) {
-    appendAutonomousLog(
-      hub,
-      'PAPER_OPEN',
-      `[${be.workspaceName}] ${be.position.symbol} reached TP1 (-1.0 SD). Stop moved to Breakeven (${be.position.entryPrice}).`,
-    );
+    const msg = `[${be.workspaceName}] ${be.position.symbol} reached TP1 (-1.0 SD). Stop moved to Breakeven (${be.position.entryPrice}).`;
+    appendAutonomousLog(hub, 'PAPER_OPEN', msg);
+    broadcastHudEvent('paper:event', {
+      eventType: 'BE',
+      workspaceId: latestWs.id,
+      workspaceName: be.workspaceName,
+      position: be.position,
+      summary: msg,
+      activeWorkspace: latestWs,
+      capitalMetrics: latestMetrics,
+      timestampUtc: new Date().toISOString(),
+    });
   }
   for (const cl of evalRes.closedEvents) {
-    appendAutonomousLog(
-      hub,
-      'PAPER_CLOSE',
-      `[${cl.workspaceName}] Closed ${cl.position.symbol} (${cl.trade.rMultiple >= 0 ? '+' : ''}${cl.trade.rMultiple}R): ${cl.position.closeReason}`,
-    );
+    const msg = `[${cl.workspaceName}] Closed ${cl.position.symbol} (${cl.trade.rMultiple >= 0 ? '+' : ''}${cl.trade.rMultiple}R): ${cl.position.closeReason}`;
+    appendAutonomousLog(hub, 'PAPER_CLOSE', msg);
+    broadcastHudEvent('paper:event', {
+      eventType: 'CLOSE',
+      workspaceId: latestWs.id,
+      workspaceName: cl.workspaceName,
+      position: cl.position,
+      trade: cl.trade,
+      reason: cl.position.closeReason ?? undefined,
+      summary: msg,
+      activeWorkspace: latestWs,
+      capitalMetrics: latestMetrics,
+      timestampUtc: new Date().toISOString(),
+    });
     void sendTelegramAlert({
       category: 'tpSlHits',
       title: `Paper Trade Closed: ${cl.position.symbol} (${cl.trade.rMultiple >= 0 ? '+' : ''}${cl.trade.rMultiple}R)`,
@@ -302,66 +444,222 @@ export async function runAutonomousCycleNow(): Promise<{
         `Entry ${cl.position.entryPrice} -> Exit ${cl.trade.actualExit}`,
       ],
     });
+    void sendWebPushAlert({
+      category: 'tpSlHits',
+      title: `Trade Closed: ${cl.position.symbol} (${cl.trade.rMultiple >= 0 ? '+' : ''}${cl.trade.rMultiple}R)`,
+      body: `${cl.position.closeReason ?? 'Closed'} · Entry ${cl.position.entryPrice} -> ${cl.trade.actualExit}`,
+      tag: `close-${cl.position.id}`,
+      url: '/',
+    });
   }
   for (const cd of evalRes.cooldownEvents) {
     appendAutonomousLog(hub, 'COOLDOWN', `[${cd.workspaceName}] COOLDOWN ENGAGED: ${cd.reason}`);
+    broadcastHudEvent('paper:event', {
+      eventType: 'COOLDOWN',
+      workspaceId: latestWs.id,
+      workspaceName: cd.workspaceName,
+      reason: cd.reason,
+      summary: `[${cd.workspaceName}] COOLDOWN ENGAGED: ${cd.reason}`,
+      activeWorkspace: latestWs,
+      capitalMetrics: latestMetrics,
+      timestampUtc: new Date().toISOString(),
+    });
     void sendTelegramAlert({
       category: 'tpSlHits',
       title: `Cooldown Lockout: ${cd.workspaceName}`,
       lines: [cd.reason, 'Autonomous order routing paused until operator unlocks cooldown.'],
     });
+    void sendWebPushAlert({
+      category: 'cooldownLocks',
+      title: `Cooldown Lock Engaged: ${cd.workspaceName}`,
+      body: cd.reason,
+      tag: `cooldown-${latestWs.id}`,
+      url: '/',
+    });
   }
 
-  // Autonomous paper position staging when agent is armed & setup is elite
+  // Autonomous paper position staging gated by Correlation Cluster Guard, Macro Blackout Feed & Model Reconciler
   let autoOpenedSymbol: string | null = null;
   const activeWs = getActiveWorkspace();
-  const openCount = activeWs.paperPositions.filter((p) => p.status === 'OPEN').length;
-  const top = scan.topSetup;
+  const openPositions = activeWs.paperPositions.filter((p) => p.status === 'OPEN');
 
-  if (
-    activeWs.agentArmed &&
-    !activeWs.cooldownLocked &&
-    openCount < 3 &&
-    top &&
-    top.setupReady &&
-    top.score >= 7.5 &&
-    top.entry !== null &&
-    top.stopLoss !== null &&
-    top.tp1 !== null &&
-    top.tp2 !== null &&
-    !activeWs.paperPositions.some((p) => p.status === 'OPEN' && p.symbol === top.symbol)
-  ) {
-    const side = top.bias === 'BULLISH' ? 'LONG' : 'SHORT';
-    const { position } = openPaperPositionInWorkspace({
-      symbol: top.symbol,
-      side,
-      entryPrice: top.entry,
-      stopLoss: top.stopLoss,
-      tp1: top.tp1,
-      tp2: top.tp2,
-      riskPct: activeWs.maxRiskPct,
-      confluenceScore: top.score,
-      source: 'AUTONOMOUS_BOSS',
-      killzone: top.killzone,
-      rationale: `Autonomous Boss detected ${top.score}/10 ${side} setup (${top.poiZone}; ${top.smtDetail})`,
-    });
-    autoOpenedSymbol = position.symbol;
-    appendAutonomousLog(
-      hub,
-      'PAPER_OPEN',
-      `[${activeWs.name}] Autonomous Boss opened ${side} ${position.symbol} @ ${position.entryPrice} (SL ${position.stopLoss} | TP2 ${position.tp2})`,
-    );
-    void sendTelegramAlert({
-      category: 'entryTriggers',
-      title: `Autonomous Paper Entry: ${side} ${position.symbol}`,
-      lines: [
-        `Score: ${position.confluenceScore}/10 | Risk: ${position.riskPct.toFixed(2)}% ($${position.riskUsd})`,
-        `Entry: ${position.entryPrice} | SL: ${position.stopLoss} | TP1: ${position.tp1} | TP2: ${position.tp2}`,
-      ],
-    });
+  if (activeWs.agentArmed && !activeWs.cooldownLocked && openPositions.length < 3) {
+    const candidates = scan.assets
+      .filter(
+        (a) =>
+          a.setupReady &&
+          a.score >= 7.5 &&
+          (a.bias === 'BULLISH' || a.bias === 'BEARISH') &&
+          a.entry !== null &&
+          a.stopLoss !== null &&
+          a.tp1 !== null &&
+          a.tp2 !== null,
+      )
+      .sort((a, b) => b.score - a.score);
+
+    for (const cand of candidates) {
+      const side = cand.bias === 'BULLISH' ? 'LONG' : 'SHORT';
+
+      // Verify 5M DexterLab + latest asset dossier alignment before staging
+      const feed5m = await fetchLiveOhlcvCandles(cand.symbol, '5M').catch(() => null);
+      const dexterAnalysis =
+        feed5m && feed5m.ok && feed5m.candles.length >= 12
+          ? analyzeIct2022Setup({
+              symbol: cand.symbol,
+              timeframe: '5M',
+              candles: feed5m.candles,
+              sessionKillzone: cand.killzone,
+              htfBias: cand.bias,
+            })
+          : null;
+
+      // Also check if 5M DexterLab directly opposes the 15M Scanner direction
+      if (
+        dexterAnalysis &&
+        dexterAnalysis.ok &&
+        dexterAnalysis.verdict !== 'NO_TRADE_WAIT' &&
+        dexterAnalysis.verdict !== cand.bias
+      ) {
+        appendAutonomousLog(
+          hub,
+          'SCAN',
+          `[SKIP ${cand.symbol}] 15M Scanner (${cand.bias}) opposes 5M DexterLab (${dexterAnalysis.verdict}) -> TIMEFRAME_CONFLICT_STANDBY.`,
+        );
+        continue;
+      }
+
+      const dossier = getAssetDossier(cand.symbol);
+      const latestRecord = dossier?.analyses[0] ?? null;
+      const reconciliation = latestRecord
+        ? reconcileSection10AndDexterLab({
+            symbol: normalizeTradingViewSymbol(cand.symbol),
+            section10: {
+              operationalStatus: latestRecord.scenario,
+              parsedLevels: {
+                scenario: latestRecord.scenario,
+                bias: latestRecord.bias,
+                ipdaPhase: latestRecord.ipdaPhase,
+                poiZone: latestRecord.poiZone,
+                entryPrice: latestRecord.entryPrice,
+                stopLoss: latestRecord.stopLoss,
+                tp1: latestRecord.tp1,
+                tp2: latestRecord.tp2,
+                tp3: latestRecord.tp3,
+                confluenceScore: latestRecord.confluenceScore,
+                invalidationRule: latestRecord.invalidationRule,
+                narrativeSummary: latestRecord.narrativeSummary,
+              },
+            },
+            dexterAnalysis,
+          })
+        : null;
+
+      const macroBlackout = scan.macroCalendar?.assessmentsBySymbol?.[cand.symbol] ?? null;
+      const gate = evaluateAutonomousCandidateGate({
+        candidateSymbol: cand.symbol,
+        candidateSide: side,
+        openPositions: openPositions.map((p) => ({
+          id: p.id,
+          symbol: p.symbol,
+          side: p.side,
+          riskPct: p.riskPct,
+          beMoved: p.beMoved,
+        })),
+        maxRiskPct: activeWs.maxRiskPct,
+        correlationMode: activeWs.correlationGuardMode ?? 'SINGLE_PER_CLUSTER',
+        macroBlackout,
+        macroPauseEnabled: activeWs.macroBlackoutPauseEnabled !== false,
+        reconciliation,
+      });
+
+      if (!gate.allowed) {
+        if (!gate.blockedBy.includes('DUPLICATE_SYMBOL')) {
+          appendAutonomousLog(hub, 'SCAN', `[GUARD ${cand.symbol}] ${gate.summary}`);
+        }
+        continue;
+      }
+
+      const propGate = evaluateWorkspacePropEntryGate({
+        ws: activeWs,
+        symbol: cand.symbol,
+        inNewsBlackout: macroBlackout?.inBlackout,
+        newsReason: macroBlackout?.reason,
+      });
+      if (!propGate.allowed) {
+        appendAutonomousLog(
+          hub,
+          'SCAN',
+          `[PROP GUARD ${cand.symbol}] ${propGate.reasons.join(' | ')}`,
+        );
+        continue;
+      }
+
+      const { position } = openPaperPositionInWorkspace({
+        symbol: cand.symbol,
+        side,
+        entryPrice: cand.entry!,
+        stopLoss: cand.stopLoss!,
+        tp1: cand.tp1!,
+        tp2: cand.tp2!,
+        riskPct: gate.adjustedRiskPct,
+        partialTp1Pct: 50,
+        confluenceScore: cand.score,
+        source: 'AUTONOMOUS_BOSS',
+        killzone: cand.killzone,
+        rationale: `Autonomous Boss detected ${cand.score}/10 ${side} setup (${cand.poiZone}; ${cand.smtDetail}; ${gate.summary})`,
+      });
+      autoOpenedSymbol = position.symbol;
+      const openSummary = `[${activeWs.name}] Autonomous Boss opened ${side} ${position.symbol} @ ${position.entryPrice} (SL ${position.stopLoss} | TP2 ${position.tp2} | ${gate.clusterCheck.cluster} @ ${position.riskPct.toFixed(2)}%)`;
+      appendAutonomousLog(hub, 'PAPER_OPEN', openSummary);
+      const afterOpenWs = getActiveWorkspace();
+      broadcastHudEvent('paper:event', {
+        eventType: 'OPEN',
+        workspaceId: afterOpenWs.id,
+        workspaceName: afterOpenWs.name,
+        position,
+        summary: openSummary,
+        activeWorkspace: afterOpenWs,
+        capitalMetrics: computeWorkspaceCapitalMetrics(afterOpenWs),
+        timestampUtc: new Date().toISOString(),
+      });
+      void sendTelegramAlert({
+        category: 'entryTriggers',
+        title: `Autonomous Paper Entry: ${side} ${position.symbol}`,
+        lines: [
+          `Score: ${position.confluenceScore}/10 | Risk: ${position.riskPct.toFixed(2)}% ($${position.riskUsd})`,
+          `Entry: ${position.entryPrice} | SL: ${position.stopLoss} | TP1: ${position.tp1} | TP2: ${position.tp2}`,
+        ],
+      });
+      void sendWebPushAlert({
+        category: 'entryTriggers',
+        title: `Entry Trigger: ${side} ${position.symbol}`,
+        body: `Entry ${position.entryPrice} | SL ${position.stopLoss} | TP2 ${position.tp2} (${position.riskPct.toFixed(2)}% risk)`,
+        tag: `open-${position.id}`,
+        url: '/',
+      });
+      break;
+    }
   }
 
   writeAutonomousHubState(hub);
+  const refreshedWs = getActiveWorkspace();
+  broadcastHudEvent('price:tick', {
+    ticks: scan.assets
+      .filter((a) => a.lastPrice !== null)
+      .map((a) => ({
+        symbol: a.symbol,
+        price: a.lastPrice!,
+        changePct: a.changePct,
+        source: 'scanner',
+        timestampUtc: scan.scannedAtUtc,
+      })),
+    workspaceId: refreshedWs.id,
+    openPositions: refreshedWs.paperPositions.filter((p) => p.status === 'OPEN'),
+    capitalMetrics: computeWorkspaceCapitalMetrics(refreshedWs),
+    cycleCount: hub.cycleCount,
+    timestampUtc: new Date().toISOString(),
+  });
+
   return {
     hub,
     autoOpenedSymbol,
@@ -377,7 +675,118 @@ export function setContinuousLoopEnabled(enabled: boolean): AutonomousHubState {
 }
 
 let autonomousTimer: NodeJS.Timeout | null = null;
+let liveTickTimer: NodeJS.Timeout | null = null;
+let liveTickBusy = false;
 let cycleCounter = 0;
+
+export function startLiveTickStreamLoop(): void {
+  if (liveTickTimer) return;
+
+  const runLiveTick = async () => {
+    if (liveTickBusy) return;
+    const sseClients = getLiveStreamClientCount();
+    const wsRoot = readWorkspacesRoot();
+    const openSymbols = Array.from(
+      new Set(
+        wsRoot.workspaces.flatMap((w) =>
+          w.paperPositions.filter((p) => p.status === 'OPEN').map((p) => p.symbol),
+        ),
+      ),
+    );
+    if (sseClients === 0 && openSymbols.length === 0) return;
+
+    liveTickBusy = true;
+    try {
+      const activeWs = getActiveWorkspace();
+      const targetSymbols = Array.from(new Set([...openSymbols, activeWs.focusAsset])).slice(0, 6);
+      const feedBySymbol: Record<string, LiveSymbolEvaluationInput> = {};
+      const ticks: HudPriceTickItem[] = [];
+      const nowUtc = new Date().toISOString();
+
+      await Promise.all(
+        targetSymbols.map(async (sym) => {
+          const feed1m = await fetchLiveOhlcvCandles(sym, '1M').catch(() => null);
+          const feed =
+            feed1m && feed1m.ok && feed1m.candles.length > 0
+              ? feed1m
+              : await fetchLiveOhlcvCandles(sym, '5M').catch(() => null);
+          if (feed?.ok && feed.metrics) {
+            feedBySymbol[sym] = {
+              markPrice: feed.metrics.lastClose,
+              recentCandles: feed.candles.slice(-16),
+            };
+            ticks.push({
+              symbol: feed.tvSymbol,
+              price: feed.metrics.lastClose,
+              changePct: feed.metrics.changePct,
+              source: feed.source,
+              timestampUtc: nowUtc,
+            });
+          }
+        }),
+      );
+
+      if (openSymbols.length > 0 && Object.keys(feedBySymbol).length > 0) {
+        const evalRes = evaluateAllWorkspacesPaperPositions(feedBySymbol);
+        const refreshed = getActiveWorkspace();
+        const metrics = computeWorkspaceCapitalMetrics(refreshed);
+        for (const be of evalRes.beEvents) {
+          broadcastHudEvent('paper:event', {
+            eventType: 'BE',
+            workspaceId: refreshed.id,
+            workspaceName: be.workspaceName,
+            position: be.position,
+            summary: `[${be.workspaceName}] ${be.position.symbol} BE Shield moved to ${be.position.entryPrice}.`,
+            activeWorkspace: refreshed,
+            capitalMetrics: metrics,
+            timestampUtc: nowUtc,
+          });
+        }
+        for (const cl of evalRes.closedEvents) {
+          broadcastHudEvent('paper:event', {
+            eventType: 'CLOSE',
+            workspaceId: refreshed.id,
+            workspaceName: cl.workspaceName,
+            position: cl.position,
+            trade: cl.trade,
+            reason: cl.position.closeReason ?? undefined,
+            summary: `[${cl.workspaceName}] Closed ${cl.position.symbol} (${cl.trade.rMultiple}R): ${cl.position.closeReason}`,
+            activeWorkspace: refreshed,
+            capitalMetrics: metrics,
+            timestampUtc: nowUtc,
+          });
+          void sendWebPushAlert({
+            category: 'tpSlHits',
+            title: `Trade Closed: ${cl.position.symbol} (${cl.trade.rMultiple}R)`,
+            body: `${cl.position.closeReason ?? 'Closed'} · Exit ${cl.trade.actualExit}`,
+            tag: `close-${cl.position.id}`,
+            url: '/',
+          });
+        }
+      }
+
+      const finalWs = getActiveWorkspace();
+      broadcastHudEvent('price:tick', {
+        ticks,
+        workspaceId: finalWs.id,
+        openPositions: finalWs.paperPositions.filter((p) => p.status === 'OPEN'),
+        capitalMetrics: computeWorkspaceCapitalMetrics(finalWs),
+        timestampUtc: nowUtc,
+      });
+    } catch {
+      // Keep live tick loop resilient
+    } finally {
+      liveTickBusy = false;
+    }
+  };
+
+  liveTickTimer = setInterval(() => {
+    void runLiveTick();
+  }, 12_000);
+  if (typeof liveTickTimer.unref === 'function') {
+    liveTickTimer.unref();
+  }
+}
 
 export function startAutonomousBrainLoop(): void {
   if (autonomousTimer) return;

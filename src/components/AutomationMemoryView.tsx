@@ -1,5 +1,6 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from 'react';
 import {
+  BellOff,
   BellRing,
   BrainCircuit,
   Clock,
@@ -7,6 +8,7 @@ import {
   CloudOff,
   Download,
   HardDrive,
+  KeyRound,
   ListTodo,
   LogIn,
   LogOut,
@@ -16,11 +18,15 @@ import {
   RefreshCw,
   Search,
   Send,
+  Smartphone,
   Square,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { getVaultAuthEnvironment } from '../lib/firebase';
 import { RoutineRule } from '../lib/mark57Protocol';
+import { SectionGuidePanel } from './SectionGuidePanel';
+import { SemanticMemoryPanel } from './SemanticMemoryPanel';
 import {
   BackgroundTaskRecord,
   JarvisRoutine,
@@ -28,7 +34,20 @@ import {
   MemoryEntryItem,
   TelegramConfigStatus,
   VaultSyncStatus,
+  WebPushConfigStatus,
 } from './types';
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
 
 const MEMORY_CATEGORIES: MemoryCategory[] = [
   'identity',
@@ -43,20 +62,24 @@ interface AutomationMemoryViewProps {
   onStateNote?: () => void;
   vaultStatus?: VaultSyncStatus;
   onSignInCloudVault?: () => Promise<void>;
+  onSignInRedirect?: () => Promise<void>;
   onSignOutCloudVault?: () => Promise<void>;
   onSyncVaultNow?: () => Promise<void>;
   onExportVaultJson?: () => Promise<void>;
   onImportVaultJson?: (rawJson: string) => Promise<{ ok: boolean; message: string }>;
+  onHandoffClaimed?: () => void;
 }
 
 export function AutomationMemoryView({
   onStateNote,
   vaultStatus,
   onSignInCloudVault,
+  onSignInRedirect,
   onSignOutCloudVault,
   onSyncVaultNow,
   onExportVaultJson,
   onImportVaultJson,
+  onHandoffClaimed,
 }: AutomationMemoryViewProps) {
   const [memories, setMemories] = useState<MemoryEntryItem[]>([]);
   const [memSearch, setMemSearch] = useState('');
@@ -97,42 +120,82 @@ export function AutomationMemoryView({
   const [tgBusy, setTgBusy] = useState(false);
   const [tgTesting, setTgTesting] = useState(false);
 
+  // Native Browser / PWA Web Push Notifications (VAPID)
+  const [pushStatus, setPushStatus] = useState<WebPushConfigStatus | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushTesting, setPushTesting] = useState(false);
+  const [localSubEndpoint, setLocalSubEndpoint] = useState<string | null>(null);
+
+  // Smart TV / Standalone PWA Cross-Device Vault Handoff
+  const [authEnv] = useState(() => getVaultAuthEnvironment());
+  const [handoffCodeGenerated, setHandoffCodeGenerated] = useState<string | null>(null);
+  const [handoffExpiresUtc, setHandoffExpiresUtc] = useState<string | null>(null);
+  const [handoffInputCode, setHandoffInputCode] = useState('');
+  const [handoffBusy, setHandoffBusy] = useState(false);
+
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadAll = useCallback(async (query = '') => {
-    const [mRes, tRes, rRes, tgRes] = await Promise.all([
-      fetch(`/api/memory?q=${encodeURIComponent(query)}`),
-      fetch('/api/tasks'),
-      fetch('/api/routines'),
-      fetch('/api/telegram/config'),
-    ]);
-    if (mRes.ok) {
-      const mData = await mRes.json();
-      setMemories(mData.entries ?? []);
-    }
-    if (tRes.ok) {
-      const tData = await tRes.json();
-      setTasks(tData.tasks ?? []);
-    }
-    if (rRes.ok) {
-      const rData = await rRes.json();
-      setRoutines(rData.routines ?? []);
-    }
-    if (tgRes.ok) {
-      const tgData = await tgRes.json();
-      if (tgData.telegram) {
-        const s = tgData.telegram as TelegramConfigStatus;
-        setTgStatus(s);
-        setTgChatIdInput(s.chatId ?? '');
-        setTgEnabled(s.enabled);
-        setTgToggles(s.toggles);
+    try {
+      const [mRes, tRes, rRes, tgRes, pushRes] = await Promise.all([
+        fetch(`/api/memory?q=${encodeURIComponent(query)}`).catch(() => null),
+        fetch('/api/tasks').catch(() => null),
+        fetch('/api/routines').catch(() => null),
+        fetch('/api/telegram/config').catch(() => null),
+        fetch('/api/push/config').catch(() => null),
+      ]);
+      if (mRes?.ok) {
+        const mData = await mRes.json();
+        setMemories(mData.entries ?? []);
       }
+      if (tRes?.ok) {
+        const tData = await tRes.json();
+        setTasks(tData.tasks ?? []);
+      }
+      if (rRes?.ok) {
+        const rData = await rRes.json();
+        setRoutines(rData.routines ?? []);
+      }
+      if (tgRes?.ok) {
+        const tgData = await tgRes.json();
+        if (tgData.telegram) {
+          const s = tgData.telegram as TelegramConfigStatus;
+          setTgStatus(s);
+          setTgChatIdInput(s.chatId ?? '');
+          setTgEnabled(s.enabled);
+          setTgToggles(s.toggles);
+        }
+      }
+      if (pushRes?.ok) {
+        const pData = await pushRes.json();
+        if (pData.webPush) {
+          setPushStatus(pData.webPush as WebPushConfigStatus);
+        }
+      }
+    } catch {
+      // Ignore transient network interruption
     }
   }, []);
 
   useEffect(() => {
     void loadAll(memSearch);
   }, [loadAll, memSearch]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
+    let active = true;
+    void navigator.serviceWorker.ready
+      .then((reg) => reg.pushManager?.getSubscription())
+      .then((sub) => {
+        if (active && sub?.endpoint) {
+          setLocalSubEndpoint(sub.endpoint);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     const hasActive = tasks.some((t) => t.status === 'queued' || t.status === 'running');
@@ -206,6 +269,184 @@ export function AutomationMemoryView({
       setFeedback(data.ok ? 'Telegram test ping dispatched successfully.' : data.error ?? 'Telegram test ping failed.');
     } finally {
       setTgTesting(false);
+    }
+  }
+
+  async function handleGenerateHandoffCode() {
+    if (handoffBusy) return;
+    setHandoffBusy(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/vault/handoff', { method: 'POST' });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        code?: string;
+        expiresAtUtc?: string;
+        error?: string;
+      };
+      if (resp.ok && data.ok && data.code) {
+        setHandoffCodeGenerated(data.code);
+        setHandoffExpiresUtc(data.expiresAtUtc ?? null);
+        setFeedback(`Generated 5-minute Vault Pairing Code ${data.code} for Smart TV / PWA transfer.`);
+      } else {
+        setFeedback(data.error ?? 'Failed to generate cross-device Vault handoff code.');
+      }
+    } finally {
+      setHandoffBusy(false);
+    }
+  }
+
+  async function handleClaimHandoffCode(e: FormEvent) {
+    e.preventDefault();
+    const cleaned = handoffInputCode.trim().toUpperCase();
+    if (!cleaned || handoffBusy) return;
+    setHandoffBusy(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/vault/handoff/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: cleaned }),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (resp.ok && data.ok) {
+        setHandoffInputCode('');
+        setFeedback(`Claimed Vault handoff ${cleaned} — workspaces, trades & dossiers restored.`);
+        onHandoffClaimed?.();
+        void loadAll(memSearch);
+      } else {
+        setFeedback(data.error ?? 'Invalid or expired handoff pairing code.');
+      }
+    } finally {
+      setHandoffBusy(false);
+    }
+  }
+
+  async function handleEnableWebPush() {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setFeedback(null);
+    try {
+      if (
+        typeof window === 'undefined' ||
+        !('Notification' in window) ||
+        !('serviceWorker' in navigator) ||
+        !('PushManager' in window)
+      ) {
+        setFeedback('Browser Web Push / Service Worker PushManager is unavailable in this environment.');
+        return;
+      }
+      if (!pushStatus?.publicKey) {
+        setFeedback('Server VAPID public key is not loaded yet.');
+        return;
+      }
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        setFeedback(`Notification permission ${permission}. Grant notification access in browser settings.`);
+        return;
+      }
+      const reg = await navigator.serviceWorker.ready;
+      const existing = await reg.pushManager.getSubscription();
+      const sub =
+        existing ??
+        (await reg.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: urlBase64ToUint8Array(pushStatus.publicKey),
+        }));
+
+      const deviceLabel = `${authEnv.isStandalonePwa ? 'PWA' : authEnv.isSmartTv ? 'SmartTV' : 'Browser'} · ${navigator.platform || 'Client'}`;
+      const resp = await fetch('/api/push/subscribe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subscription: sub.toJSON(),
+          deviceLabel,
+        }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.webPush) {
+        setPushStatus(data.webPush as WebPushConfigStatus);
+        setLocalSubEndpoint(sub.endpoint);
+        setFeedback('Native Browser/PWA Web Push enabled for Killzone Sweeps, Entries & Cooldown Locks.');
+      } else {
+        setFeedback(data.error ?? 'Failed to register Web Push device.');
+      }
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : 'Failed to initialize Web Push subscription.');
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleDisableWebPush() {
+    if (pushBusy) return;
+    setPushBusy(true);
+    setFeedback(null);
+    try {
+      let endpoint = localSubEndpoint ?? '';
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.ready.catch(() => null);
+        const sub = await reg?.pushManager?.getSubscription().catch(() => null);
+        if (sub) {
+          endpoint = sub.endpoint;
+          await sub.unsubscribe().catch(() => undefined);
+        }
+      }
+      if (endpoint) {
+        const resp = await fetch('/api/push/unsubscribe', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint }),
+        });
+        const data = await resp.json();
+        if (resp.ok && data.webPush) {
+          setPushStatus(data.webPush as WebPushConfigStatus);
+        }
+      }
+      setLocalSubEndpoint(null);
+      setFeedback('Unsubscribed this device from Web Push alerts.');
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleSaveWebPushPrefs(
+    nextEnabled: boolean,
+    nextToggles: WebPushConfigStatus['toggles'],
+  ) {
+    setPushBusy(true);
+    try {
+      const resp = await fetch('/api/push/toggles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: nextEnabled, toggles: nextToggles }),
+      });
+      const data = await resp.json();
+      if (resp.ok && data.webPush) {
+        setPushStatus(data.webPush as WebPushConfigStatus);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  }
+
+  async function handleSendWebPushTest() {
+    if (pushTesting) return;
+    setPushTesting(true);
+    setFeedback(null);
+    try {
+      const resp = await fetch('/api/push/test', { method: 'POST' });
+      const data = await resp.json();
+      if (data.webPush) {
+        setPushStatus(data.webPush as WebPushConfigStatus);
+      }
+      setFeedback(
+        data.ok
+          ? 'Web Push test notification dispatched to subscribed devices.'
+          : data.error ?? 'No active Web Push subscribers yet — click Enable Browser/PWA Push first.',
+      );
+    } finally {
+      setPushTesting(false);
     }
   }
 
@@ -400,6 +641,8 @@ export function AutomationMemoryView({
         </h1>
       </div>
 
+      <SectionGuidePanel sectionId="automation" />
+
       {feedback && (
         <div role="status" className="ac-surface rounded-xl px-4 py-2.5 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
           {feedback}
@@ -508,7 +751,13 @@ export function AutomationMemoryView({
             <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
               <div className="text-[10px] text-[#646D67] dark:text-[#8E9892] uppercase">Firestore Cloud Vault</div>
               <div className={vaultStatus.cloudSaved ? 'text-[#2A8556] dark:text-[#5DBE8A] font-semibold' : 'text-amber-600 dark:text-amber-300'}>
-                {vaultStatus.signedIn ? (vaultStatus.cloudSaved ? 'SYNCED' : 'PENDING SYNC') : 'SIGN IN TO SYNC'}
+                {vaultStatus.signedIn
+                  ? vaultStatus.quotaExceeded
+                    ? 'QUOTA PAUSED (LOCAL ACTIVE)'
+                    : vaultStatus.cloudSaved
+                      ? 'SYNCED'
+                      : 'PENDING SYNC'
+                  : 'SIGN IN TO SYNC'}
               </div>
             </div>
             <div className="ac-surface-muted p-3 rounded-xl space-y-0.5">
@@ -526,10 +775,96 @@ export function AutomationMemoryView({
           </div>
 
           {vaultStatus.error && (
-            <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-600 dark:text-rose-300">
-              Vault Sync Warning: {vaultStatus.error}
+            <div role="alert" className="p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/35 text-xs font-mono text-rose-600 dark:text-rose-300 space-y-1">
+              <div>Vault Sync Warning: {vaultStatus.error}</div>
+              {vaultStatus.quotaExceeded && vaultStatus.upgradeUrl && (
+                <div>
+                  <a
+                    href={vaultStatus.upgradeUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline font-semibold hover:opacity-80"
+                  >
+                    Open Firebase Console Firestore Database Quota &amp; Upgrade Settings
+                  </a>
+                </div>
+              )}
             </div>
           )}
+
+          {/* Cross-Device Smart TV & Standalone PWA Vault Handoff + Redirect Sign-In */}
+          <div
+            data-testid="vault-handoff-panel"
+            className="ac-surface-muted rounded-xl p-3.5 space-y-3 border border-black/[0.06] dark:border-white/[0.06]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-3.5 h-3.5 text-[#5DBE8A]" aria-hidden="true" />
+                <span className="text-xs font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                  Standalone PWA &amp; Smart TV Auth / Vault Handoff
+                </span>
+              </div>
+              <span className="text-[10px] font-mono uppercase text-[#646D67] dark:text-[#8E9892]">
+                Env: {authEnv.isSmartTv ? 'Smart TV' : authEnv.isStandalonePwa ? 'Standalone PWA' : authEnv.isIframe ? 'Preview iFrame' : 'Standard Browser'} · Auth: {authEnv.recommendedMethod.toUpperCase()}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {!vaultStatus.signedIn && onSignInRedirect && (
+                <button
+                  type="button"
+                  data-testid="vault-signin-redirect-btn"
+                  onClick={() => void onSignInRedirect()}
+                  className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+                >
+                  <Smartphone className="w-3.5 h-3.5 text-[#5DBE8A]" aria-hidden="true" />
+                  Sign In via Redirect (PWA / TV Fallback)
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="vault-handoff-generate-btn"
+                disabled={handoffBusy}
+                onClick={() => void handleGenerateHandoffCode()}
+                className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+              >
+                <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
+                {handoffBusy ? 'Generating...' : 'Generate 5-Min Pairing Code'}
+              </button>
+
+              {handoffCodeGenerated && (
+                <div
+                  data-testid="vault-handoff-code"
+                  className="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/35 text-xs font-mono font-bold text-[#2A8556] dark:text-[#5DBE8A]"
+                >
+                  CODE: {handoffCodeGenerated}
+                  {handoffExpiresUtc ? ` · exp ${handoffExpiresUtc.slice(11, 16)}Z` : ''}
+                </div>
+              )}
+
+              <form onSubmit={handleClaimHandoffCode} className="flex items-center gap-1.5 ml-auto">
+                <input
+                  data-testid="vault-handoff-claim-input"
+                  type="text"
+                  value={handoffInputCode}
+                  onChange={(e) => setHandoffInputCode(e.target.value.toUpperCase())}
+                  placeholder="ABCD-1234"
+                  maxLength={12}
+                  aria-label="Enter 5-minute Vault Handoff Code"
+                  className="w-28 ac-surface rounded-lg px-2.5 py-1.5 text-xs font-mono uppercase text-[#161B18] dark:text-[#E8ECE9]"
+                />
+                <button
+                  type="submit"
+                  data-testid="vault-handoff-claim-btn"
+                  disabled={handoffBusy || !handoffInputCode.trim()}
+                  className="ac-primary-btn px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer disabled:opacity-45"
+                >
+                  Claim Vault
+                </button>
+              </form>
+            </div>
+          </div>
         </section>
       )}
 
@@ -671,6 +1006,129 @@ export function AutomationMemoryView({
           </div>
         )}
       </section>
+
+      {/* 0B. Native Browser & PWA Web Push Notifications (VAPID, No Telegram Required) */}
+      <section data-testid="web-push-section" className="ac-surface rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Smartphone className="w-4 h-4 text-[#5DBE8A]" aria-hidden="true" />
+            <div>
+              <h3 className="text-sm font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                Native Browser &amp; PWA Web Push Notifications (VAPID)
+              </h3>
+              <p className="text-xs text-[#646D67] dark:text-[#8E9892]">
+                Instant lock-screen alerts on mobile, desktop &amp; installed PWAs for Killzone Sweeps, Entries, TP/SL Hits &amp; Cooldown Locks — zero Telegram dependency.
+              </p>
+            </div>
+          </div>
+
+          <div className="text-xs font-mono">
+            {pushStatus?.subscriptionCount ? (
+              <span className="text-[#2A8556] dark:text-[#5DBE8A]">
+                {pushStatus.subscriptionCount} DEVICE{pushStatus.subscriptionCount === 1 ? '' : 'S'} SUBSCRIBED
+                {localSubEndpoint ? ' · THIS DEVICE ACTIVE' : ''}
+              </span>
+            ) : (
+              <span className="text-amber-500">VAPID READY · 0 DEVICES SUBSCRIBED</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            data-testid="webpush-enable-btn"
+            disabled={pushBusy}
+            onClick={() => void handleEnableWebPush()}
+            className="ac-primary-btn inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+          >
+            <BellRing className="w-3.5 h-3.5" aria-hidden="true" />
+            {localSubEndpoint ? 'Re-Verify Device Push' : 'Enable Browser / PWA Push'}
+          </button>
+
+          {localSubEndpoint && (
+            <button
+              type="button"
+              data-testid="webpush-disable-btn"
+              disabled={pushBusy}
+              onClick={() => void handleDisableWebPush()}
+              className="ac-glass-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs text-rose-500 cursor-pointer"
+            >
+              <BellOff className="w-3.5 h-3.5" aria-hidden="true" />
+              Unsubscribe Device
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="webpush-test-btn"
+            disabled={pushTesting}
+            onClick={() => void handleSendWebPushTest()}
+            className="ac-glass-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-medium cursor-pointer"
+          >
+            <Send className="w-3.5 h-3.5" aria-hidden="true" />
+            {pushTesting ? 'Dispatching...' : 'Send Test Web Push'}
+          </button>
+
+          {pushStatus && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-[#161B18] dark:text-[#E8ECE9] ml-auto cursor-pointer">
+              <input
+                type="checkbox"
+                checked={pushStatus.enabled}
+                onChange={(e) => void handleSaveWebPushPrefs(e.target.checked, pushStatus.toggles)}
+              />
+              Push Channel Enabled
+            </label>
+          )}
+        </div>
+
+        {pushStatus && (
+          <div className="flex flex-wrap gap-2.5 text-xs text-[#161B18] dark:text-[#E8ECE9]">
+            {(
+              [
+                { key: 'killzoneSweeps', label: 'Killzone Sweeps' },
+                { key: 'entryTriggers', label: 'Entry Triggers' },
+                { key: 'tpSlHits', label: 'TP / SL Closures' },
+                { key: 'cooldownLocks', label: 'Cooldown Locks' },
+                { key: 'trainingEpochs', label: 'AI Training Epochs' },
+              ] as const
+            ).map((item) => (
+              <label
+                key={item.key}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full ac-surface-muted cursor-pointer"
+              >
+                <input
+                  type="checkbox"
+                  checked={pushStatus.toggles[item.key]}
+                  onChange={(e) =>
+                    void handleSaveWebPushPrefs(pushStatus.enabled, {
+                      ...pushStatus.toggles,
+                      [item.key]: e.target.checked,
+                    })
+                  }
+                />
+                <span>{item.label}</span>
+              </label>
+            ))}
+          </div>
+        )}
+
+        {pushStatus && pushStatus.devices.length > 0 && (
+          <div className="ac-surface-muted rounded-xl p-3 space-y-1 text-[11px] font-mono">
+            <div className="text-[#646D67] dark:text-[#8E9892] uppercase">Registered Push Endpoints</div>
+            {pushStatus.devices.map((d) => (
+              <div key={d.id} className="flex items-center justify-between gap-2 text-[#161B18] dark:text-[#E8ECE9]">
+                <span>{d.deviceLabel}</span>
+                <span className="text-[#646D67] dark:text-[#8E9892]">
+                  {d.lastDeliveredAtUtc ? `Last push ${d.lastDeliveredAtUtc.slice(11, 19)}Z` : `Added ${d.createdAtUtc.slice(0, 10)}`}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <SemanticMemoryPanel />
 
       {/* 1. Long-Term Memory */}
       <section className="ac-surface rounded-2xl p-5 space-y-4">
@@ -894,7 +1352,7 @@ export function AutomationMemoryView({
                         value={steerDrafts[task.id] ?? ''}
                         onChange={(e) => setSteerDrafts((prev) => ({ ...prev, [task.id]: e.target.value }))}
                         placeholder="Send live steering instruction..."
-                        className="flex-1 min-w-[200px] ac-surface rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
+                        className="w-full sm:w-auto sm:flex-1 sm:min-w-[200px] ac-surface rounded-lg px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
                       />
                       <button
                         type="button"

@@ -3,6 +3,7 @@ import { BrainCircuit, Cpu, FlaskConical, Play, RefreshCw, Sparkles } from 'luci
 import { BacktestResult, EquityPeriodFilter, SelfTrainingEpochReport } from '../lib/backtestEngine';
 import { TV_SYMBOL_PRESETS } from '../lib/ictDexter';
 import { EquityCurveChart } from './OverviewPulseCharts';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import { AutonomousHubStateView } from './types';
 
 interface BacktestTrainingViewProps {
@@ -18,6 +19,8 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
   const [sdTargetLevel, setSdTargetLevel] = useState<'-1.0' | '-2.0' | '-2.5'>('-2.0');
   const [killzoneFilter, setKillzoneFilter] = useState<'ALL' | 'KILLZONES_ONLY'>('ALL');
   const [moveSlToBeAtTp1, setMoveSlToBeAtTp1] = useState(true);
+  const [frictionBps, setFrictionBps] = useState('2.5');
+  const [partialExitPct, setPartialExitPct] = useState('50');
 
   const [backtestResult, setBacktestResult] = useState<(BacktestResult & { dataSource?: string }) | null>(null);
   const [eqPeriod, setEqPeriod] = useState<EquityPeriodFilter>('ALL');
@@ -47,6 +50,9 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
     setRunningBacktest(true);
     setFeedback(null);
     try {
+      const totalBps = Number(frictionBps) || 0;
+      const spreadBps = Math.round(totalBps * 0.6 * 100) / 100;
+      const slippageBps = Math.round(totalBps * 0.4 * 100) / 100;
       const resp = await fetch('/api/backtest/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -58,6 +64,9 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
           moveSlToBeAtTp1,
           killzoneFilter,
           sdTargetLevel,
+          spreadBps,
+          slippageBps,
+          partialExitAtTp1Pct: Number(partialExitPct),
         }),
       });
       const data = await resp.json();
@@ -158,6 +167,8 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
         </div>
       </div>
 
+      <SectionGuidePanel sectionId="backtest" />
+
       {feedback && (
         <div role="status" className="ac-surface rounded-xl px-4 py-2.5 text-xs font-mono text-[#2A8556] dark:text-[#5DBE8A]">
           {feedback}
@@ -167,7 +178,7 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
       {/* Strategy Configuration Bar */}
       <form
         onSubmit={handleRunBacktest}
-        className="ac-surface rounded-2xl p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3 items-end text-xs font-mono"
+        className="ac-surface rounded-2xl p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5 items-end text-xs font-mono"
       >
         <div className="col-span-2">
           <label htmlFor="bt-symbol" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
@@ -179,11 +190,28 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
             onChange={(e) => setSymbol(e.target.value)}
             className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs text-[#161B18] dark:text-[#E8ECE9]"
           >
-            {TV_SYMBOL_PRESETS.map((p) => (
-              <option key={p.symbol} value={p.symbol}>
-                {p.label} ({p.symbol})
-              </option>
-            ))}
+            {(() => {
+              const seen = new Set<string>();
+              const combined: Array<{ symbol: string; label: string }> = [];
+              for (const p of TV_SYMBOL_PRESETS) {
+                seen.add(p.symbol);
+                combined.push({ symbol: p.symbol, label: p.label });
+              }
+              for (const tw of hubState?.trackedWatchlist ?? []) {
+                if (!seen.has(tw.symbol)) {
+                  seen.add(tw.symbol);
+                  combined.push({
+                    symbol: tw.symbol,
+                    label: tw.isCustomTracked ? `${tw.label} [Radar]` : tw.label,
+                  });
+                }
+              }
+              return combined.map((p) => (
+                <option key={p.symbol} value={p.symbol}>
+                  {p.label} ({p.symbol})
+                </option>
+              ));
+            })()}
           </select>
         </div>
 
@@ -271,8 +299,41 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
           </select>
         </div>
 
-        <div className="flex flex-col gap-2">
-          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#161B18] dark:text-[#E8ECE9] cursor-pointer">
+        <div>
+          <label htmlFor="bt-friction" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+            Spread+Slip
+          </label>
+          <select
+            id="bt-friction"
+            value={frictionBps}
+            onChange={(e) => setFrictionBps(e.target.value)}
+            className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs text-[#161B18] dark:text-[#E8ECE9]"
+          >
+            <option value="0">0.0 bps (Ideal)</option>
+            <option value="2.5">2.5 bps (Tight)</option>
+            <option value="5.0">5.0 bps (Std)</option>
+            <option value="10.0">10.0 bps (Wide)</option>
+          </select>
+        </div>
+
+        <div>
+          <label htmlFor="bt-partial" className="block text-[11px] text-[#646D67] dark:text-[#8E9892] mb-1">
+            TP1 Scale Out
+          </label>
+          <select
+            id="bt-partial"
+            value={partialExitPct}
+            onChange={(e) => setPartialExitPct(e.target.value)}
+            className="w-full ac-surface-muted rounded-lg px-2.5 py-2 text-xs text-[#161B18] dark:text-[#E8ECE9]"
+          >
+            <option value="0">0% (Full Runner)</option>
+            <option value="50">50% @ TP1</option>
+            <option value="75">75% @ TP1</option>
+          </select>
+        </div>
+
+        <div className="col-span-2 sm:col-span-3 lg:col-span-3 flex flex-wrap items-center justify-between gap-3 pt-2">
+          <label className="inline-flex items-center gap-1.5 text-[11px] text-[#161B18] dark:text-[#E8ECE9] cursor-pointer whitespace-nowrap">
             <input
               type="checkbox"
               checked={moveSlToBeAtTp1}
@@ -284,7 +345,7 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
             type="submit"
             data-testid="run-backtest-btn"
             disabled={runningBacktest}
-            className="ac-primary-btn inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50"
+            className="ac-primary-btn inline-flex items-center justify-center gap-1.5 py-2 px-4 rounded-full text-xs font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
           >
             {runningBacktest ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -335,7 +396,7 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
                 {backtestResult.metrics.profitFactor}
               </div>
               <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5">
-                {backtestResult.metrics.totalTrades} total trades
+                {backtestResult.metrics.totalTrades} trades · -{Number(backtestResult.metrics.totalFrictionR ?? 0).toFixed(2)}R cost
               </div>
             </div>
             <div className="ac-surface rounded-2xl p-4">
@@ -344,7 +405,7 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
                 {backtestResult.metrics.maxDrawdownPct}%
               </div>
               <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5">
-                Conservative SL-first
+                SL-first · {backtestResult.config.partialExitAtTp1Pct ?? 0}% TP1 exit
               </div>
             </div>
           </div>
@@ -460,7 +521,7 @@ export function BacktestTrainingView({ onRefreshWorkspaceState }: BacktestTraini
 
         {!latestEpoch ? (
           <div className="ac-surface-muted rounded-xl p-4 text-xs font-mono text-[#646D67] dark:text-[#8E9892]">
-            No AI Self-Training Epoch run yet. Click &ldquo;Train Self-Learning Epoch&rdquo; above to train JARVIS across US100, EURUSD, XAUUSD, BTCUSDT &amp; Deriv V75 real historical bars.
+            No AI Self-Training Epoch run yet. Click &ldquo;Train Self-Learning Epoch&rdquo; above to train JARVIS across all tracked Watchlist &amp; Smart Money Radar real historical bars.
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">

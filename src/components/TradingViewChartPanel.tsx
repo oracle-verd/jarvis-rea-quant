@@ -26,7 +26,7 @@ import {
   WELTRADE_SYMBOL_PRESETS,
 } from '../lib/ictDexter';
 import { LiveMtfPairResponse, renderLiveFeedChartImage } from '../lib/liveChartRenderer';
-import { ThemeMode } from './types';
+import { ChartChromiumPoolStatusView, ThemeMode } from './types';
 
 export interface CapturedChartFrame {
   timeframe: string;
@@ -140,6 +140,11 @@ export function TradingViewChartPanel({
   const [screenVisionActive, setScreenVisionActive] = useState(false);
   const [visionStatusNote, setVisionStatusNote] = useState<string | null>(null);
   const [visionWarning, setVisionWarning] = useState<string | null>(null);
+  const [poolStatus, setPoolStatus] = useState<ChartChromiumPoolStatusView | null>(null);
+  const [lastCaptureMeta, setLastCaptureMeta] = useState<{
+    poolWarm?: boolean;
+    captureLatencyMs?: number;
+  } | null>(null);
 
   const chartAreaRef = useRef<HTMLDivElement | null>(null);
   const primaryIframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -199,6 +204,19 @@ export function TradingViewChartPanel({
       videoRef.current.srcObject = null;
     }
     setScreenVisionActive(false);
+  }, []);
+
+  useEffect(() => {
+    fetch('/api/vision/chart-capture/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; pool?: ChartChromiumPoolStatusView } | null) => {
+        if (data?.ok && data.pool) {
+          setPoolStatus(data.pool);
+        }
+      })
+      .catch(() => {
+        // Ignore transient status fetch failure
+      });
   }, []);
 
   useEffect(() => {
@@ -317,10 +335,13 @@ export function TradingViewChartPanel({
         });
 
         const [resp, pixelResp] = await Promise.all([
-          fetch(`/api/ict/live-candles?${qs.toString()}`),
+          fetch(`/api/ict/live-candles?${qs.toString()}`).catch(() => null),
           fetch(`/api/vision/chart-capture?${chartPixelQs.toString()}`).catch(() => null),
         ]);
-        const snap = (await resp.json()) as LiveMtfPairResponse;
+        const snap: LiveMtfPairResponse =
+          resp && resp.ok
+            ? ((await resp.json().catch(() => null)) as LiveMtfPairResponse)
+            : ({ ok: false, nyTime: '', primary: null } as unknown as LiveMtfPairResponse);
         setLastSnapshot(snap);
         onFeedSnapshotUpdated?.(snap);
 
@@ -331,8 +352,22 @@ export function TradingViewChartPanel({
                 mimeType?: string;
                 dataBase64?: string;
                 previewUrl?: string;
+                poolWarm?: boolean;
+                captureLatencyMs?: number;
               } | null)
             : null;
+        if (pixelCapture?.ok) {
+          setLastCaptureMeta({
+            poolWarm: pixelCapture.poolWarm,
+            captureLatencyMs: pixelCapture.captureLatencyMs,
+          });
+          fetch('/api/vision/chart-capture/status')
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data: { ok?: boolean; pool?: ChartChromiumPoolStatusView } | null) => {
+              if (data?.ok && data.pool) setPoolStatus(data.pool);
+            })
+            .catch(() => {});
+        }
 
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
           if (pixelCapture?.ok && pixelCapture.dataBase64 && pixelCapture.previewUrl) {
@@ -747,7 +782,7 @@ export function TradingViewChartPanel({
             </button>
           </div>
 
-          <form onSubmit={handleApplySymbol} className="flex items-center gap-1.5">
+          <form onSubmit={handleApplySymbol} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 w-full sm:w-auto">
             <label htmlFor="tv-symbol-input" className="sr-only">
               Chart Symbol
             </label>
@@ -757,11 +792,11 @@ export function TradingViewChartPanel({
               value={tickerInput}
               onChange={(e) => setTickerInput(e.target.value)}
               placeholder={isWeltradeActive ? 'PainX-400, FX-Vol-40' : 'V75, CAPITALCOM:US100, FX:EURUSD'}
-              className="w-44 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
+              className="w-full sm:w-44 bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9] focus:outline-none focus:border-[#2A8556] dark:focus:border-[#5DBE8A]"
             />
             <button
               type="submit"
-              className="ac-primary-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer"
+              className="ac-primary-btn px-2.5 py-1 rounded-lg text-xs font-medium cursor-pointer whitespace-nowrap shrink-0"
             >
               Load Chart
             </button>
@@ -1052,7 +1087,7 @@ export function TradingViewChartPanel({
             DexterLab SMT Pair: {normalizedSymbol} vs{' '}
             {normalizeTradingViewSymbol(correlatedSymbol)} ({activeTf.slotName})
           </span>
-          <form onSubmit={handleApplySmtSymbol} className="flex items-center gap-1.5">
+          <form onSubmit={handleApplySmtSymbol} className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 w-full sm:w-auto">
             <label htmlFor="smt-symbol-input" className="text-[#646D67] dark:text-[#8E9892]">
               Correlated Ticker:
             </label>
@@ -1061,11 +1096,11 @@ export function TradingViewChartPanel({
               type="text"
               value={smtInput}
               onChange={(e) => setSmtInput(e.target.value)}
-              className="w-36 bg-white dark:bg-[#141917] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-xs text-[#161B18] dark:text-[#E8ECE9]"
+              className="w-full sm:w-36 bg-white dark:bg-[#141917] border border-black/15 dark:border-white/15 rounded-lg px-2 py-1 text-xs text-[#161B18] dark:text-[#E8ECE9]"
             />
             <button
               type="submit"
-              className="ac-glass-btn px-2.5 py-1 rounded-lg text-amber-700 dark:text-amber-200 cursor-pointer"
+              className="ac-glass-btn px-2.5 py-1 rounded-lg text-amber-700 dark:text-amber-200 cursor-pointer shrink-0"
             >
               Pair
             </button>
@@ -1081,7 +1116,7 @@ export function TradingViewChartPanel({
         data-testid="tradingview-chart-container"
         className={`grid gap-px bg-black/10 dark:bg-white/10 ${showSmtChart ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}
       >
-        <div className={`relative h-[440px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
+        <div className={`relative h-[320px] sm:h-[420px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
           {primaryChartLoading && (
             <div
               data-testid="tv-chart-loading-badge"
@@ -1127,7 +1162,7 @@ export function TradingViewChartPanel({
         </div>
 
         {showSmtChart && (
-          <div className={`relative h-[440px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
+          <div className={`relative h-[320px] sm:h-[420px] lg:h-[490px] ${themeMode === 'dark' ? 'bg-[#0B100E]' : 'bg-white'}`}>
             {smtChartLoading && (
               <div className="pointer-events-none absolute top-3 right-3 z-10 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg ac-surface text-xs font-mono text-amber-700 dark:text-amber-200">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500" aria-hidden="true" />
@@ -1152,7 +1187,7 @@ export function TradingViewChartPanel({
       </div>
 
       {/* Live Feed Telemetry & IPDA Status Strip */}
-      {(visionStatusNote || visionWarning || activeSnap?.primary?.metrics || activeSnap?.primary?.liveQuote || activeSnap?.ipdaTime) && (
+      {(visionStatusNote || visionWarning || activeSnap?.primary?.metrics || activeSnap?.primary?.liveQuote || activeSnap?.ipdaTime || poolStatus?.chromiumAvailable) && (
         <div className="px-4 py-2.5 bg-[#F0F3F1]/80 dark:bg-[#101613] border-t border-black/[0.08] dark:border-white/[0.08] text-xs font-mono flex flex-wrap items-center justify-between gap-2">
           <div className="space-y-0.5">
             {visionWarning && <div className="text-amber-700 dark:text-amber-300">{visionWarning}</div>}
@@ -1184,6 +1219,19 @@ export function TradingViewChartPanel({
                 <span className="text-[#161B18] dark:text-[#E8ECE9]">{activeSnap.primary.liveQuote.ask}</span>
               </span>
             ) : null}
+            {poolStatus && poolStatus.chromiumAvailable && (
+              <span data-testid="chart-pool-status">
+                Vision Pool:{' '}
+                <span className={poolStatus.poolWarm ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'}>
+                  {poolStatus.poolWarm ? 'WARM' : 'READY'}
+                </span>
+                {lastCaptureMeta?.captureLatencyMs !== undefined
+                  ? ` (${lastCaptureMeta.captureLatencyMs}ms)`
+                  : poolStatus.avgLatencyMs !== null
+                    ? ` (avg ${poolStatus.avgLatencyMs}ms)`
+                    : ''}
+              </span>
+            )}
           </div>
         </div>
       )}

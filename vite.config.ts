@@ -28,6 +28,8 @@ export default defineConfig(() => {
           theme_color: '#0E1310',
           background_color: '#0E1310',
           display: 'standalone',
+          orientation: 'any',
+          categories: ['finance', 'productivity', 'utilities'],
           start_url: '/',
           scope: '/',
           icons: [
@@ -52,6 +54,7 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          importScripts: ['/sw-push.js'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
           navigateFallbackDenylist: [/^\/api\//, /^\/apps\//],
@@ -78,7 +81,7 @@ export default defineConfig(() => {
         },
         devOptions: {
           enabled: true,
-          type: 'module',
+          type: 'classic',
         },
       }),
       // Copies src/assets into dist/ so root-relative URLs like

@@ -16,13 +16,20 @@ import {
   type TradeRecord,
 } from './learningJournal.ts';
 
+import { type CorrelationClusterId, getCorrelationCluster } from './quantGuards.ts';
+import {
+  computeAssetSpecificScannerAdjustment,
+  computePerformanceMatrix,
+} from './performanceMatrix.ts';
+
 export type EquityPeriodFilter = 'SESSION' | '7D' | '30D' | '90D' | 'ALL';
 
 export interface WatchlistAssetSpec {
   symbol: string;
   label: string;
   correlatedSymbol: string;
-  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO' | 'DERIV_SYNTHETIC';
+  assetClass: 'INDEX_FUTURES' | 'FX' | 'METALS' | 'CRYPTO' | 'DERIV_SYNTHETIC' | 'WELTRADE_SYNTHETIC' | 'CUSTOM';
+  isCustomTracked?: boolean;
 }
 
 export const SCANNER_WATCHLIST: WatchlistAssetSpec[] = [
@@ -109,6 +116,13 @@ export interface ScannerAssetSnapshot {
   setupReady: boolean;
   killzone: string;
   scannedAtUtc: string;
+  correlationCluster?: CorrelationClusterId;
+  isCustomTracked?: boolean;
+  matrixWeightApplied?: {
+    delta: number;
+    recommendedSd: string;
+    rationale: string;
+  };
   error?: string;
 }
 
@@ -121,6 +135,9 @@ export interface BacktestConfig {
   moveSlToBeAtTp1: boolean;
   killzoneFilter: 'ALL' | 'KILLZONES_ONLY';
   sdTargetLevel: '-1.0' | '-2.0' | '-2.5';
+  spreadBps?: number;
+  slippageBps?: number;
+  partialExitAtTp1Pct?: number;
   ruleWeights?: RuleWeightRecord[];
 }
 
@@ -143,6 +160,8 @@ export interface BacktestTrade {
   tp1Level: number;
   actualExit: number;
   beTriggered: boolean;
+  partialTp1Taken?: boolean;
+  frictionR?: number;
   outcome: 'WIN' | 'LOSS' | 'BREAKEVEN';
   rMultiple: number;
   pnlUsd: number;
@@ -174,6 +193,7 @@ export interface BacktestMetrics {
   avgWinR: number;
   avgLossR: number;
   endingEquityUsd: number;
+  totalFrictionR?: number;
 }
 
 export interface BacktestResult {
@@ -200,6 +220,7 @@ export interface TrainingEpochCandidateScore {
   moveSlToBeAtTp1: boolean;
   sdTargetLevel: '-1.0' | '-2.0' | '-2.5';
   killzoneFilter: 'ALL' | 'KILLZONES_ONLY';
+  partialExitAtTp1Pct?: number;
   trainTrades: number;
   trainExpectancyR: number;
   oosTrades: number;
@@ -331,11 +352,12 @@ export function scoreScannerAsset(params: {
   primaryCandles: Candle[];
   correlatedCandles?: Candle[] | null;
   ruleWeights?: RuleWeightRecord[];
+  trades?: TradeRecord[];
   error?: string;
 }): ScannerAssetSnapshot {
   const nowIso = new Date().toISOString();
   const ny = getNyKillzoneStatus();
-  const { spec, timeframe, source, primaryCandles, correlatedCandles, ruleWeights, error } = params;
+  const { spec, timeframe, source, primaryCandles, correlatedCandles, ruleWeights, trades, error } = params;
 
   if (!primaryCandles || primaryCandles.length < 10) {
     return {
@@ -365,6 +387,8 @@ export function scoreScannerAsset(params: {
       setupReady: false,
       killzone: ny.killzone,
       scannedAtUtc: nowIso,
+      correlationCluster: getCorrelationCluster(spec.symbol),
+      isCustomTracked: spec.isCustomTracked,
       error,
     };
   }
@@ -400,6 +424,8 @@ export function scoreScannerAsset(params: {
       setupReady: false,
       killzone: ny.killzone,
       scannedAtUtc: nowIso,
+      correlationCluster: getCorrelationCluster(spec.symbol),
+      isCustomTracked: spec.isCustomTracked,
       error,
     };
   }
@@ -463,6 +489,25 @@ export function scoreScannerAsset(params: {
     }
   }
 
+  // Per-Asset x Per-Killzone empirical matrix feedback
+  let matrixWeightApplied: ScannerAssetSnapshot['matrixWeightApplied'];
+  if (trades && trades.length >= 3) {
+    const matrix = computePerformanceMatrix(trades);
+    const adj = computeAssetSpecificScannerAdjustment({
+      matrix,
+      symbol: spec.symbol,
+      killzone: ny.killzone,
+    });
+    if (adj.delta !== 0 && adj.rationale) {
+      score += adj.delta;
+      matrixWeightApplied = {
+        delta: adj.delta,
+        recommendedSd: adj.recommendedSd,
+        rationale: adj.rationale,
+      };
+    }
+  }
+
   const finalScore = Math.max(0, Math.min(10, roundVal(score, 1)));
   const setupReady =
     finalScore >= 7 &&
@@ -502,6 +547,9 @@ export function scoreScannerAsset(params: {
     setupReady,
     killzone: ny.killzone,
     scannedAtUtc: nowIso,
+    correlationCluster: getCorrelationCluster(spec.symbol),
+    isCustomTracked: spec.isCustomTracked,
+    ...(matrixWeightApplied ? { matrixWeightApplied } : {}),
   };
 }
 
@@ -521,6 +569,12 @@ function deriveCausalBiasFromHistory(slice: Candle[]): 'BULLISH' | 'BEARISH' {
 export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]): BacktestResult {
   const safeRiskPct = Math.max(0.1, Math.min(1.0, config.riskPct || 1.0));
   const safeCapital = Math.max(100, config.accountCapital || 100000);
+  const spreadBps = Math.max(0, Math.min(50, Number(config.spreadBps ?? 0)));
+  const slippageBps = Math.max(0, Math.min(50, Number(config.slippageBps ?? 0)));
+  const partialTp1Fraction =
+    config.sdTargetLevel === '-1.0'
+      ? 0
+      : Math.max(0, Math.min(0.8, (Number(config.partialExitAtTp1Pct ?? 0) || 0) / 100));
   const symbol = normalizeTradingViewSymbol(config.symbol);
   const precision = inferAssetPrecision(symbol, candles[candles.length - 1]?.close);
   const isSynthetic = isDerivSyntheticSymbol(symbol) || isWeltradeSymbol(symbol);
@@ -636,11 +690,17 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
 
     let effectiveSl = plan.stopLoss;
     let beTriggered = false;
+    let partialTp1Taken = false;
+    let lockedTp1R = 0;
     let maxFavorableR = 0;
     let exitIdx = candles.length - 1;
     let actualExit = candles[candles.length - 1].close;
     let rMultiple = 0;
     let outcome: BacktestTrade['outcome'] = 'BREAKEVEN';
+
+    const totalFrictionPrice = plan.entry * ((spreadBps + slippageBps) / 10_000);
+    const frictionR = roundVal(totalFrictionPrice / riskPerUnit, 3);
+    const tp1R = Math.max(0, (setup.verdict === 'BULLISH' ? plan.tp1Neg1_0Sd - plan.entry : plan.entry - plan.tp1Neg1_0Sd) / riskPerUnit);
 
     for (let j = entryIdx + 1; j < candles.length; j++) {
       const future = candles[j];
@@ -655,38 +715,58 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
         if (future.low <= effectiveSl) {
           exitIdx = j;
           actualExit = effectiveSl;
-          rMultiple = beTriggered ? 0 : -1.0;
-          outcome = beTriggered ? 'BREAKEVEN' : 'LOSS';
+          const remainFrac = partialTp1Taken ? 1 - partialTp1Fraction : 1;
+          const remainR = beTriggered ? 0 : -1.0;
+          rMultiple = roundVal(lockedTp1R + remainFrac * remainR - frictionR, 2);
+          outcome = rMultiple > 0.05 ? 'WIN' : rMultiple < -0.05 ? 'LOSS' : 'BREAKEVEN';
           break;
         }
-        if (config.moveSlToBeAtTp1 && !beTriggered && future.high >= plan.tp1Neg1_0Sd) {
-          beTriggered = true;
-          effectiveSl = plan.entry;
+        if (future.high >= plan.tp1Neg1_0Sd) {
+          if (partialTp1Fraction > 0 && !partialTp1Taken) {
+            partialTp1Taken = true;
+            lockedTp1R = partialTp1Fraction * tp1R;
+          }
+          if (config.moveSlToBeAtTp1 && !beTriggered) {
+            beTriggered = true;
+            effectiveSl = plan.entry;
+          }
         }
         if (future.high >= targetPrice) {
           exitIdx = j;
           actualExit = targetPrice;
-          rMultiple = roundVal((targetPrice - plan.entry) / riskPerUnit, 2);
-          outcome = rMultiple > 0 ? 'WIN' : 'BREAKEVEN';
+          const remainFrac = partialTp1Taken ? 1 - partialTp1Fraction : 1;
+          const runnerR = (targetPrice - plan.entry) / riskPerUnit;
+          rMultiple = roundVal(lockedTp1R + remainFrac * runnerR - frictionR, 2);
+          outcome = rMultiple > 0.05 ? 'WIN' : rMultiple < -0.05 ? 'LOSS' : 'BREAKEVEN';
           break;
         }
       } else {
         if (future.high >= effectiveSl) {
           exitIdx = j;
           actualExit = effectiveSl;
-          rMultiple = beTriggered ? 0 : -1.0;
-          outcome = beTriggered ? 'BREAKEVEN' : 'LOSS';
+          const remainFrac = partialTp1Taken ? 1 - partialTp1Fraction : 1;
+          const remainR = beTriggered ? 0 : -1.0;
+          rMultiple = roundVal(lockedTp1R + remainFrac * remainR - frictionR, 2);
+          outcome = rMultiple > 0.05 ? 'WIN' : rMultiple < -0.05 ? 'LOSS' : 'BREAKEVEN';
           break;
         }
-        if (config.moveSlToBeAtTp1 && !beTriggered && future.low <= plan.tp1Neg1_0Sd) {
-          beTriggered = true;
-          effectiveSl = plan.entry;
+        if (future.low <= plan.tp1Neg1_0Sd) {
+          if (partialTp1Fraction > 0 && !partialTp1Taken) {
+            partialTp1Taken = true;
+            lockedTp1R = partialTp1Fraction * tp1R;
+          }
+          if (config.moveSlToBeAtTp1 && !beTriggered) {
+            beTriggered = true;
+            effectiveSl = plan.entry;
+          }
         }
         if (future.low <= targetPrice) {
           exitIdx = j;
           actualExit = targetPrice;
-          rMultiple = roundVal((plan.entry - targetPrice) / riskPerUnit, 2);
-          outcome = rMultiple > 0 ? 'WIN' : 'BREAKEVEN';
+          const remainFrac = partialTp1Taken ? 1 - partialTp1Fraction : 1;
+          const runnerR = (plan.entry - targetPrice) / riskPerUnit;
+          rMultiple = roundVal(lockedTp1R + remainFrac * runnerR - frictionR, 2);
+          outcome = rMultiple > 0.05 ? 'WIN' : rMultiple < -0.05 ? 'LOSS' : 'BREAKEVEN';
           break;
         }
       }
@@ -695,12 +775,12 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
       if (j === candles.length - 1) {
         exitIdx = j;
         actualExit = future.close;
-        rMultiple = roundVal(
+        const remainFrac = partialTp1Taken ? 1 - partialTp1Fraction : 1;
+        const openR =
           setup.verdict === 'BULLISH'
             ? (future.close - plan.entry) / riskPerUnit
-            : (plan.entry - future.close) / riskPerUnit,
-          2,
-        );
+            : (plan.entry - future.close) / riskPerUnit;
+        rMultiple = roundVal(lockedTp1R + remainFrac * openR - frictionR, 2);
         outcome = rMultiple > 0.05 ? 'WIN' : rMultiple < -0.05 ? 'LOSS' : 'BREAKEVEN';
       }
     }
@@ -744,6 +824,8 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
       tp1Level: roundVal(plan.tp1Neg1_0Sd, precision),
       actualExit: roundVal(actualExit, precision),
       beTriggered,
+      partialTp1Taken,
+      frictionR,
       outcome,
       rMultiple,
       pnlUsd,
@@ -817,6 +899,7 @@ export function runWalkForwardBacktest(config: BacktestConfig, candles: Candle[]
       avgWinR: wins > 0 ? roundVal(grossProfitR / wins, 2) : 0,
       avgLossR: losses > 0 ? roundVal(-grossLossR / losses, 2) : 0,
       endingEquityUsd: equity,
+      totalFrictionR: roundVal(trades.reduce((sum, t) => sum + (t.frictionR ?? 0), 0), 2),
     },
     equityCurve,
     trades,
@@ -830,9 +913,13 @@ export function runSelfTrainingEpoch(params: {
   currentWeights: RuleWeightRecord[];
   accountCapital?: number;
   riskPct?: number;
+  spreadBps?: number;
+  slippageBps?: number;
 }): SelfTrainingEpochReport {
   const safeCapital = Math.max(1000, params.accountCapital ?? 100_000);
   const safeRiskPct = Math.max(0.1, Math.min(1.0, params.riskPct ?? 1.0));
+  const spreadBps = params.spreadBps ?? 1.5;
+  const slippageBps = params.slippageBps ?? 1.0;
   const validDatasets = params.datasets.filter((d) => d.candles.length >= 60);
 
   const policyGrid: Array<{
@@ -840,17 +927,21 @@ export function runSelfTrainingEpoch(params: {
     moveSlToBeAtTp1: boolean;
     sdTargetLevel: '-1.0' | '-2.0';
     killzoneFilter: 'ALL' | 'KILLZONES_ONLY';
+    partialExitAtTp1Pct: number;
   }> = [];
 
   for (const minConfluence of [6, 7, 8]) {
     for (const moveSlToBeAtTp1 of [true, false]) {
       for (const sdTargetLevel of ['-1.0', '-2.0'] as const) {
-        policyGrid.push({
-          minConfluence,
-          moveSlToBeAtTp1,
-          sdTargetLevel,
-          killzoneFilter: 'ALL',
-        });
+        for (const partialExitAtTp1Pct of sdTargetLevel === '-2.0' ? [0, 50] : [0]) {
+          policyGrid.push({
+            minConfluence,
+            moveSlToBeAtTp1,
+            sdTargetLevel,
+            killzoneFilter: 'ALL',
+            partialExitAtTp1Pct,
+          });
+        }
       }
     }
   }
@@ -881,6 +972,8 @@ export function runSelfTrainingEpoch(params: {
           timeframe: ds.timeframe,
           accountCapital: safeCapital,
           riskPct: safeRiskPct,
+          spreadBps,
+          slippageBps,
           ...policy,
         },
         trainSlice,
@@ -894,6 +987,8 @@ export function runSelfTrainingEpoch(params: {
           timeframe: ds.timeframe,
           accountCapital: safeCapital,
           riskPct: safeRiskPct,
+          spreadBps,
+          slippageBps,
           ...policy,
         },
         oosSlice,

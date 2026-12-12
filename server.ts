@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,13 +37,17 @@ import {
   formatAssetDossierForPrompt,
   formatIpdaLookbackSummary,
   formatIpdaTimeSummary,
+  getAllTrackedWatchlistSpecs,
   getAssetDossier,
+  getSmartMoneyAssetRadar,
   listAssetDossiers,
   listAssetDossierSummaries,
   recordAssetAnalysis,
   startAssetTrackerLoop,
+  syncSmartMoneyWatchlistRadar,
   verifyAssetWithLiveMarket,
 } from './server/assetLedger.ts';
+import { getMacroBlackoutForSymbol, getMacroBlackoutsForSymbols } from './server/macroCalendarService.ts';
 import {
   fetchFull8TfTelemetrySnapshot,
   fetchLiveMtfPairSnapshot,
@@ -58,9 +63,16 @@ import {
   runDayTraderNewsCli,
   runPythonBudgetAndRiskCheck,
 } from './server/dayTraderBridge.ts';
-import { captureRealChartPixels } from './server/chartComputerUse.ts';
+import { captureRealChartPixels, getChartChromiumPoolStatus } from './server/chartComputerUse.ts';
 import { runSandboxedPython } from './server/pythonInterpreter.ts';
 import { parseMasterAnalysisLevels } from './src/lib/ipdaEngine.ts';
+import { computePerformanceMatrix } from './src/lib/performanceMatrix.ts';
+import {
+  type PropChallengePresetId,
+  type PropEvaluationRules,
+} from './src/lib/propCompliance.ts';
+import { runDeepArtifactInspect, runEvmSandboxSimulation } from './server/evmForkSandbox.ts';
+import { type SemanticCorpusKind, searchSemanticMemory } from './server/semanticMemory.ts';
 import {
   forgetMemoryFact,
   type MemoryCategory,
@@ -94,19 +106,24 @@ import { attachVoiceLiveServer } from './server/voiceLive.ts';
 import {
   addTradeToActiveWorkspace,
   applyRuleWeightToActiveWorkspace,
+  attachBrokerExecutionToPosition,
   type BrokerAdapterId,
   closePaperPositionManually,
   computeWorkspaceCapitalMetrics,
   createWorkspaceAccount,
   evaluateAllWorkspacesPaperPositions,
+  evaluateWorkspacePropEntryGate,
   getActiveWorkspace,
   getBrokerAdapterEnvStatus,
   listWorkspacesSummary,
+  type LiveSymbolEvaluationInput,
   openPaperPositionInWorkspace,
   type ReadinessStepState,
   setWorkspaceAgentPauseOrCooldown,
   switchActiveWorkspace,
   updateWorkspaceBrokerGuard,
+  updateWorkspacePropRules,
+  updateWorkspaceQuantGuardSettings,
   updateWorkspaceReadinessStep,
 } from './server/autonomousWorkspaceStore.ts';
 import {
@@ -117,13 +134,24 @@ import {
   runLiveWatchlistScan,
   setContinuousLoopEnabled,
   startAutonomousBrainLoop,
+  startLiveTickStreamLoop,
 } from './server/autonomousOrchestrator.ts';
+import { routeGuardedBrokerOrder } from './server/brokerExecutionService.ts';
+import { broadcastHudEvent, registerHudSseClient } from './server/liveStreamBus.ts';
 import {
   getPublicTelegramStatus,
   sendTelegramAlert,
   type TelegramAlertToggles,
   updateTelegramConfig,
 } from './server/telegramNotifier.ts';
+import {
+  getPublicWebPushStatus,
+  removeWebPushSubscription,
+  saveWebPushSubscription,
+  sendWebPushAlert,
+  updateWebPushSettings,
+  type WebPushToggles,
+} from './server/webPushNotifier.ts';
 import { type RoutineRule } from './src/lib/mark57Protocol.ts';
 import {
   analyzeIct2022Setup,
@@ -131,7 +159,13 @@ import {
   calculateDexterLabProjections,
   type Candle,
   getNyKillzoneStatus,
+  normalizeTradingViewSymbol,
 } from './src/lib/ictDexter.ts';
+import {
+  analyzeCoupled15m5m1m,
+  analyzeFourHourPo3,
+} from './src/lib/ictPo3MtfEngine.ts';
+import { type CorrelationGuardMode, evaluateCorrelatedExposure } from './src/lib/quantGuards.ts';
 import {
   ALLOWED_REA_PROBES,
   type AnalysisMode,
@@ -141,19 +175,44 @@ import {
 } from './src/lib/reaProtocol.ts';
 import { extractReaDirective, validateRebuiltAppId } from './src/lib/targetSecurity.ts';
 import { computeJournalStats, type FailureTag } from './src/lib/learningJournal.ts';
+import { compactFramesPayload } from './src/lib/httpUtils.ts';
+import { buildUnifiedIctSynthesis } from './src/lib/unifiedIctSynthesis.ts';
+import { type WeltradeCategory } from './src/lib/weltradeFleet.ts';
+import {
+  analyzeSingleWeltradeFleetItem,
+  getWeltradeFleetSnapshot,
+  scanWeltradeFleetBatch,
+  startWeltradeFleetBackgroundLoop,
+} from './server/weltradeFleetService.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const VALID_MODES = new Set<JarvisMode>(['CORE', 'RE-LAB', 'ICT-DEXTER', 'LEARNING']);
+
+const vaultHandoffTokens = new Map<
+  string,
+  { snapshot: Record<string, unknown>; expiresAtMs: number }
+>();
 
 async function startServer() {
   ensureWorkspaceSeeded();
   startRoutineScheduler();
   startAssetTrackerLoop();
   startAutonomousBrainLoop();
+  startLiveTickStreamLoop();
+  startWeltradeFleetBackgroundLoop();
 
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '40mb' }));
+
+  // Live Server-Sent Events Stream (Price ticks, Paper Desk updates & Sweep alerts)
+  app.get('/api/stream', (req, res) => {
+    const activeWorkspace = getActiveWorkspace();
+    registerHudSseClient(req, res, {
+      activeWorkspace,
+      capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+    });
+  });
 
   // System & HUD State
   app.get('/api/state', (_req, res) => {
@@ -220,6 +279,59 @@ async function startServer() {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Failed to restore vault snapshot.',
+      });
+    }
+  });
+
+  // Cross-Device Short-Lived Vault Handoff Token (for Smart TV / Standalone PWAs without OAuth popups)
+  app.post('/api/vault/handoff', (_req, res) => {
+    try {
+      const nowMs = Date.now();
+      for (const [k, v] of vaultHandoffTokens.entries()) {
+        if (v.expiresAtMs <= nowMs) vaultHandoffTokens.delete(k);
+      }
+      if (vaultHandoffTokens.size >= 25) {
+        const oldestKey = vaultHandoffTokens.keys().next().value;
+        if (oldestKey) vaultHandoffTokens.delete(oldestKey);
+      }
+      const rawHex = crypto.randomBytes(4).toString('hex').toUpperCase();
+      const code = `${rawHex.slice(0, 4)}-${rawHex.slice(4, 8)}`;
+      const exported = exportFullVaultSnapshot();
+      const expiresAtMs = nowMs + 5 * 60_000;
+      vaultHandoffTokens.set(code, {
+        snapshot: exported.snapshot as unknown as Record<string, unknown>,
+        expiresAtMs,
+      });
+      res.json({
+        ok: true,
+        code,
+        expiresAtUtc: new Date(expiresAtMs).toISOString(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to create handoff code.',
+      });
+    }
+  });
+
+  app.post('/api/vault/handoff/claim', (req, res) => {
+    try {
+      const normalizedCode = String(req.body?.code ?? '').trim().toUpperCase();
+      const entry = vaultHandoffTokens.get(normalizedCode);
+      if (!entry || entry.expiresAtMs <= Date.now()) {
+        if (entry) vaultHandoffTokens.delete(normalizedCode);
+        res.status(404).json({ ok: false, error: 'Handoff code invalid or expired (5-minute limit).' });
+        return;
+      }
+      vaultHandoffTokens.delete(normalizedCode);
+      const restored = restoreVaultSnapshot(entry.snapshot);
+      appendCommand('SYSTEM', `Cross-device Vault handoff claimed (${normalizedCode}).`);
+      res.json({ ok: true, ...restored, snapshot: entry.snapshot });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to claim vault handoff.',
       });
     }
   });
@@ -536,6 +648,48 @@ async function startServer() {
     res.json({ ok: true, reports: listEvidenceReports() });
   });
 
+  app.post('/api/rea/deep-inspect', async (req, res) => {
+    try {
+      const artifactName = String(req.body?.artifactName ?? '').trim();
+      if (!artifactName) {
+        res.status(400).json({ ok: false, error: 'artifactName is required.' });
+        return;
+      }
+      const inspection = await runDeepArtifactInspect(artifactName);
+      res.json(inspection);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Deep artifact inspection failed.',
+      });
+    }
+  });
+
+  app.post('/api/rea/evm-sim', async (req, res) => {
+    try {
+      const artifactName = String(req.body?.artifactName ?? '').trim();
+      if (!artifactName) {
+        res.status(400).json({ ok: false, error: 'artifactName is required.' });
+        return;
+      }
+      const state = readState();
+      const sandboxVerified =
+        typeof req.body?.sandboxVerified === 'boolean' ? req.body.sandboxVerified : state.sandboxVerified;
+      const forkRpcUrl = req.body?.forkRpcUrl ? String(req.body.forkRpcUrl) : undefined;
+      const result = await runEvmSandboxSimulation({
+        artifactName,
+        sandboxVerified,
+        forkRpcUrl,
+      });
+      res.status(result.status === 'blocked' ? 403 : 200).json(result);
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'EVM fork simulation failed.',
+      });
+    }
+  });
+
   app.post('/api/rea/analyze', async (req, res) => {
     try {
       const artifactName = validateArtifactName(String(req.body?.artifactName ?? ''));
@@ -731,19 +885,61 @@ async function startServer() {
         res.status(400).json({ ok: false, error: 'At least 5 valid OHLC candles are required.' });
         return;
       }
+      const sym = String(req.body?.symbol ?? 'NQ1!');
+      const tf = String(req.body?.timeframe ?? '5M');
+      const kz = String(req.body?.sessionKillzone ?? getNyKillzoneStatus().killzone);
+      const bias = (String(req.body?.htfBias ?? 'BEARISH').toUpperCase() as Bias) || 'BEARISH';
+      const slBuf = Number(req.body?.slBuffer ?? 0);
+      const prec = Number(req.body?.precision ?? 2);
+
       const analysis = analyzeIct2022Setup({
         candles,
-        symbol: String(req.body?.symbol ?? 'NQ1!'),
-        timeframe: String(req.body?.timeframe ?? '5M'),
-        sessionKillzone: String(req.body?.sessionKillzone ?? getNyKillzoneStatus().killzone),
-        htfBias: (String(req.body?.htfBias ?? 'BEARISH').toUpperCase() as Bias) || 'BEARISH',
+        symbol: sym,
+        timeframe: tf,
+        sessionKillzone: kz,
+        htfBias: bias,
         anchorHigh: req.body?.anchorHigh !== undefined && req.body?.anchorHigh !== '' ? Number(req.body.anchorHigh) : undefined,
         anchorLow: req.body?.anchorLow !== undefined && req.body?.anchorLow !== '' ? Number(req.body.anchorLow) : undefined,
-        slBuffer: Number(req.body?.slBuffer ?? 0),
+        slBuffer: slBuf,
         swingLookback: Number(req.body?.swingLookback ?? 2),
-        precision: Number(req.body?.precision ?? 2),
+        precision: prec,
       });
-      res.json(analysis);
+
+      const candles4h = Array.isArray(req.body?.candles4h) ? (req.body.candles4h as Candle[]) : [];
+      const candles15m = Array.isArray(req.body?.candles15m) ? (req.body.candles15m as Candle[]) : [];
+      const candles5m = Array.isArray(req.body?.candles5m) ? (req.body.candles5m as Candle[]) : tf.toUpperCase() === '5M' ? candles : [];
+      const candles1m = Array.isArray(req.body?.candles1m) ? (req.body.candles1m as Candle[]) : tf.toUpperCase() === '1M' ? candles : [];
+
+      const fourHourPo3 =
+        candles4h.length >= 3
+          ? analyzeFourHourPo3({
+              candles4h,
+              livePrice: candles1m.slice(-1)[0]?.close ?? candles.slice(-1)[0]?.close ?? null,
+              precision: prec,
+            })
+          : null;
+
+      const coupledMtf =
+        candles15m.length >= 5 || candles5m.length >= 5 || candles1m.length >= 5
+          ? analyzeCoupled15m5m1m({
+              symbol: sym,
+              candles15m,
+              candles5m,
+              candles1m,
+              candles4h,
+              fourHourPo3,
+              htfDailyBias: bias,
+              slBuffer: slBuf,
+              precision: prec,
+              sessionKillzone: kz,
+            })
+          : null;
+
+      res.json({
+        ...analysis,
+        fourHourPo3,
+        coupledMtf,
+      });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Candle analysis failed.' });
     }
@@ -774,8 +970,19 @@ async function startServer() {
         return;
       }
 
-      const fullMtf = await fetchFull8TfTelemetrySnapshot(symbol, correlatedSymbol).catch(() => null);
-      const liveSnap = await fetchLiveMtfPairSnapshot(symbol, tradingViewInterval, correlatedSymbol).catch(() => null);
+      const [fullMtf, liveSnap, realRenderedChart] = await Promise.all([
+        fetchFull8TfTelemetrySnapshot(symbol, correlatedSymbol).catch(() => null),
+        fetchLiveMtfPairSnapshot(symbol, tradingViewInterval, correlatedSymbol).catch(() => null),
+        Promise.race([
+          captureRealChartPixels({
+            symbol,
+            timeframe: tradingViewInterval,
+            theme: 'dark',
+          }).catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 4_500)),
+        ]),
+      ]);
+
       const envelope = computeVerifiedPriceEnvelope({
         symbol,
         precision: fullMtf?.precision ?? liveSnap?.primary?.precision ?? 2,
@@ -838,12 +1045,7 @@ async function startServer() {
         }).promptDigest;
       }
 
-      const realRenderedChart = await captureRealChartPixels({
-        symbol,
-        timeframe: tradingViewInterval,
-        theme: 'dark',
-      }).catch(() => null);
-
+      const compactInputFrames = compactFramesPayload(frames, 8, 8_500_000);
       const enrichedFrames =
         realRenderedChart?.ok && realRenderedChart.dataBase64
           ? [
@@ -854,9 +1056,9 @@ async function startServer() {
                 dataBase64: realRenderedChart.dataBase64,
                 capturedAtNy: ny.nyTime,
               },
-              ...frames,
+              ...compactInputFrames,
             ]
-          : frames;
+          : compactInputFrames;
 
       let analysis = await analyzeChartStackWithGemini({
         symbol,
@@ -874,6 +1076,7 @@ async function startServer() {
         ipdaLookbackSummary,
         fullMtfTelemetrySummary: fullMtf?.summaryText,
         dayTraderRiskSummary: dayTraderPrecheckPrompt,
+        quantModelSummary: req.body?.quantModelSummary ? String(req.body.quantModelSummary) : undefined,
         verifiedPriceEnvelopeSummary,
         appContextSummary: req.body?.appContextSummary ? String(req.body.appContextSummary) : undefined,
       });
@@ -940,6 +1143,51 @@ async function startServer() {
         });
       }
 
+      const macroAssessment = await getMacroBlackoutForSymbol(symbol).catch(() => null);
+      const liveCandlesForDex = fullMtf?.simulationCandles ?? liveSnap?.primary?.candles ?? [];
+      const dexFromMtf =
+        liveCandlesForDex.length >= 10
+          ? analyzeIct2022Setup({
+              candles: liveCandlesForDex,
+              symbol,
+              timeframe: fullMtf?.simulationTimeframe ?? '5M',
+              sessionKillzone: ny.killzone,
+              htfBias:
+                fullMtf?.dossiersByTf?.['4H']?.bias === 'BULLISH' || fullMtf?.dossiersByTf?.['Daily']?.bias === 'BULLISH'
+                  ? 'BULLISH'
+                  : fullMtf?.dossiersByTf?.['4H']?.bias === 'BEARISH' || fullMtf?.dossiersByTf?.['Daily']?.bias === 'BEARISH'
+                    ? 'BEARISH'
+                    : parsedPlan.bias !== 'NEUTRAL'
+                      ? parsedPlan.bias
+                      : 'NO_TRADE_WAIT',
+              precision: fullMtf?.precision ?? liveSnap?.primary?.precision ?? 2,
+            })
+          : null;
+
+      const unifiedSynthesis = buildUnifiedIctSynthesis({
+        symbol,
+        correlatedSymbol,
+        timeframe: tradingViewInterval,
+        livePrice:
+          liveSnap?.primary?.metrics?.lastClose ??
+          fullMtf?.simulationCandles.slice(-1)[0]?.close ??
+          envelope?.lastClose ??
+          null,
+        precision: fullMtf?.precision ?? liveSnap?.primary?.precision ?? 2,
+        dossiersByTf: fullMtf?.dossiersByTf ?? null,
+        dexterAnalysis: dexFromMtf,
+        fourHourPo3: fullMtf?.fourHourPo3 ?? liveSnap?.fourHourPo3 ?? null,
+        coupledMtf: fullMtf?.coupled15m5m1m ?? liveSnap?.coupled15m5m1m ?? null,
+        masterReportMarkdown: analysis,
+        ipdaLookback: fullMtf?.ipdaLookback ?? liveSnap?.ipdaLookback ?? null,
+        ipdaTime: fullMtf?.ipdaTime ?? liveSnap?.ipdaTime ?? null,
+        macroAssessment: macroAssessment?.assessment ?? null,
+        dayTraderSuite: dayTraderValidation,
+        assetDossier: recorded.dossier,
+        smtComparisonSummary: liveSnap?.smtComparisonSummary ?? null,
+        maxWorkspaceRiskPct: readState().maxRiskPct,
+      });
+
       appendCommand('JARVIS', `Completed 10-Section + 9.5 Master Standard Analysis for ${recorded.dossier.symbol} (${frames.length} frames) -> Asset Dossier updated.`);
       res.json({
         ok: true,
@@ -948,6 +1196,10 @@ async function startServer() {
         dossier: recorded.dossier,
         recordedAnalysis: recorded.record,
         dayTraderValidation,
+        unifiedSynthesis,
+        dossiersByTf: fullMtf?.dossiersByTf ?? null,
+        fourHourPo3: fullMtf?.fourHourPo3 ?? null,
+        coupledMtf: fullMtf?.coupled15m5m1m ?? null,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Chart analysis failed.';
@@ -1064,6 +1316,50 @@ async function startServer() {
     }
   });
 
+  app.get('/api/weltrade/fleet', async (req, res) => {
+    try {
+      const refreshQuotes = req.query.quotes === '1' || req.query.quotes === 'true';
+      const fleet = await getWeltradeFleetSnapshot(refreshQuotes);
+      res.json(fleet);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load Weltrade SyntX fleet.',
+      });
+    }
+  });
+
+  app.post('/api/weltrade/fleet/scan', async (req, res) => {
+    try {
+      const category = (req.body?.category ? String(req.body.category) : 'ALL') as WeltradeCategory | 'ALL';
+      const limit = req.body?.limit !== undefined ? Number(req.body.limit) : 10;
+      const fleet = await scanWeltradeFleetBatch({ category, limit });
+      res.json(fleet);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Weltrade SyntX fleet scan failed.',
+      });
+    }
+  });
+
+  app.post('/api/weltrade/fleet/analyze-one', async (req, res) => {
+    try {
+      const symbol = String(req.body?.symbol ?? '').trim();
+      if (!symbol) {
+        res.status(400).json({ ok: false, error: 'symbol is required.' });
+        return;
+      }
+      const result = await analyzeSingleWeltradeFleetItem(symbol);
+      res.status(result.ok ? 200 : 404).json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to analyze Weltrade instrument.',
+      });
+    }
+  });
+
   app.get('/api/ict/live-candles', async (req, res) => {
     try {
       const symbol = String(req.query.symbol ?? 'CAPITALCOM:US100');
@@ -1071,7 +1367,8 @@ async function startServer() {
       const correlated = typeof req.query.correlated === 'string' && req.query.correlated.trim()
         ? req.query.correlated.trim()
         : undefined;
-      const snapshot = await fetchLiveMtfPairSnapshot(symbol, tf, correlated);
+      const includeCoupled = req.query.coupled === '1' || req.query.coupled === 'true';
+      const snapshot = await fetchLiveMtfPairSnapshot(symbol, tf, correlated, { includeCoupled });
       res.json(snapshot);
     } catch (err) {
       res.status(500).json({
@@ -1227,6 +1524,50 @@ async function startServer() {
     });
   });
 
+  app.get('/api/ict/asset-radar', (_req, res) => {
+    try {
+      const hub = readAutonomousHubState();
+      const radar = getSmartMoneyAssetRadar(hub.lastScannerResult?.assets ?? []);
+      res.json({
+        ok: true,
+        radar,
+        ny: getNyKillzoneStatus(),
+        lastScannerUtc: hub.lastScannerResult?.scannedAtUtc ?? null,
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to build Smart Money asset radar.',
+      });
+    }
+  });
+
+  app.post('/api/ict/asset-radar/sync', async (req, res) => {
+    try {
+      const hub = readAutonomousHubState();
+      const symbol = typeof req.body?.symbol === 'string' ? req.body.symbol.trim() : undefined;
+      const addSymbol = typeof req.body?.addSymbol === 'string' ? req.body.addSymbol.trim() : undefined;
+      const radar = await syncSmartMoneyWatchlistRadar({
+        symbol: symbol || undefined,
+        addSymbol: addSymbol || undefined,
+        scannerAssets: hub.lastScannerResult?.assets ?? [],
+      });
+      if (addSymbol) {
+        appendCommand('JARVIS', `Added ${addSymbol} to Living Smart Money Asset Radar.`);
+      }
+      res.json({
+        ok: true,
+        radar,
+        ny: getNyKillzoneStatus(),
+      });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to sync Smart Money asset radar.',
+      });
+    }
+  });
+
   // Continuous Learning Journal Routes (Scoped to Active Workspace)
   app.get('/api/journal', (_req, res) => {
     const ws = getActiveWorkspace();
@@ -1303,6 +1644,39 @@ async function startServer() {
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Weight proposal failed.' });
+    }
+  });
+
+  app.get('/api/journal/matrix', (_req, res) => {
+    const activeWorkspace = getActiveWorkspace();
+    res.json({
+      ok: true,
+      workspaceId: activeWorkspace.id,
+      workspaceName: activeWorkspace.name,
+      matrix: computePerformanceMatrix(activeWorkspace.trades),
+    });
+  });
+
+  app.get('/api/memory/semantic', async (req, res) => {
+    try {
+      const query = typeof req.query.q === 'string' ? req.query.q : '';
+      const limit = req.query.limit ? Math.max(1, Math.min(30, Number(req.query.limit))) : 12;
+      const corpusRaw = typeof req.query.corpus === 'string' ? req.query.corpus.toUpperCase() : 'ALL';
+      const corpusFilter: SemanticCorpusKind | 'ALL' =
+        corpusRaw === 'MEMORY' || corpusRaw === 'TRADE' || corpusRaw === 'DOSSIER' || corpusRaw === 'RE_LEDGER'
+          ? corpusRaw
+          : 'ALL';
+      const result = await searchSemanticMemory({
+        query,
+        limit,
+        corpusFilter,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Semantic memory search failed.',
+      });
     }
   });
 
@@ -1437,6 +1811,85 @@ async function startServer() {
     }
   });
 
+  // Live Red-Folder Economic Calendar & Macro Blackout Feed
+  app.get('/api/macro-calendar', async (req, res) => {
+    try {
+      const symbol = typeof req.query.symbol === 'string' && req.query.symbol.trim()
+        ? normalizeTradingViewSymbol(req.query.symbol.trim())
+        : null;
+      const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+      const tracked = getAllTrackedWatchlistSpecs().map((s) => s.symbol);
+      const targetSymbols = symbol
+        ? Array.from(new Set([symbol, ...tracked]))
+        : tracked;
+      const { feed, assessmentsBySymbol } = await getMacroBlackoutsForSymbols(targetSymbols, {
+        forceRefresh,
+      });
+      res.json({
+        ok: true,
+        feed: {
+          ok: feed.ok,
+          source: feed.source,
+          fetchedAtUtc: feed.fetchedAtUtc,
+          upcomingHighImpact: feed.upcomingHighImpact,
+          error: feed.error,
+        },
+        assessment: symbol ? assessmentsBySymbol[symbol] ?? null : null,
+        assessmentsBySymbol,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to load live macro calendar.',
+      });
+    }
+  });
+
+  app.post('/api/workspaces/quant-guards', (req, res) => {
+    try {
+      const activeWorkspace = updateWorkspaceQuantGuardSettings({
+        correlationGuardMode:
+          req.body?.correlationGuardMode === 'SPLIT_RISK' ||
+          req.body?.correlationGuardMode === 'SINGLE_PER_CLUSTER'
+            ? (req.body.correlationGuardMode as CorrelationGuardMode)
+            : undefined,
+        macroBlackoutPauseEnabled:
+          typeof req.body?.macroBlackoutPauseEnabled === 'boolean'
+            ? req.body.macroBlackoutPauseEnabled
+            : undefined,
+      });
+      res.json({
+        ok: true,
+        activeWorkspace,
+        capitalMetrics: computeWorkspaceCapitalMetrics(activeWorkspace),
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update quant guard settings.',
+      });
+    }
+  });
+
+  app.post('/api/workspaces/prop-rules', (req, res) => {
+    try {
+      const presetId = req.body?.presetId as PropChallengePresetId | undefined;
+      const rules = req.body?.rules as Partial<PropEvaluationRules> | undefined;
+      const activeWorkspace = updateWorkspacePropRules({ presetId, rules });
+      const capitalMetrics = computeWorkspaceCapitalMetrics(activeWorkspace);
+      res.json({
+        ok: true,
+        activeWorkspace,
+        capitalMetrics,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update prop evaluation rules.',
+      });
+    }
+  });
+
   // Live Paper Positions, Open Risk Allocation & Cooldown Controls (03 / ROTATE)
   app.get('/api/paper-desk', (_req, res) => {
     const ws = getActiveWorkspace();
@@ -1454,10 +1907,85 @@ async function startServer() {
     });
   });
 
-  app.post('/api/paper-desk/open', (req, res) => {
+  app.post('/api/paper-desk/open', async (req, res) => {
     try {
-      const symbol = String(req.body?.symbol ?? '').trim();
+      const symbol = normalizeTradingViewSymbol(String(req.body?.symbol ?? '').trim());
       const side = String(req.body?.side ?? 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+      const activeWs = getActiveWorkspace();
+      const overrideGuard = Boolean(req.body?.overrideGuard);
+      const enforceGuards = req.body?.enforceGuards !== false;
+
+      let resolvedRiskPct =
+        req.body?.riskPct !== undefined ? Number(req.body.riskPct) : activeWs.maxRiskPct;
+
+      if (enforceGuards && !overrideGuard) {
+        const openPositions = activeWs.paperPositions.filter((p) => p.status === 'OPEN');
+        if (openPositions.some((p) => normalizeTradingViewSymbol(p.symbol) === symbol)) {
+          res.status(409).json({
+            ok: false,
+            guardBlocked: 'DUPLICATE_SYMBOL',
+            error: `Paper position already open on ${symbol}.`,
+          });
+          return;
+        }
+        const clusterCheck = evaluateCorrelatedExposure({
+          candidateSymbol: symbol,
+          candidateSide: side,
+          openPositions: openPositions.map((p) => ({
+            id: p.id,
+            symbol: p.symbol,
+            side: p.side,
+            riskPct: p.riskPct,
+            beMoved: p.beMoved,
+          })),
+          maxRiskPct: activeWs.maxRiskPct,
+          mode: activeWs.correlationGuardMode ?? 'SINGLE_PER_CLUSTER',
+        });
+        if (!clusterCheck.allowed) {
+          res.status(409).json({
+            ok: false,
+            guardBlocked: 'CORRELATION_CLUSTER',
+            clusterCheck,
+            error: clusterCheck.reason,
+          });
+          return;
+        }
+        resolvedRiskPct = Math.min(resolvedRiskPct, clusterCheck.adjustedRiskPct);
+
+        let macroAssessmentInBlackout = false;
+        let macroReason: string | undefined;
+        if (activeWs.macroBlackoutPauseEnabled !== false && !req.body?.overrideMacroBlackout) {
+          const macro = await getMacroBlackoutForSymbol(symbol).catch(() => null);
+          if (macro?.assessment.inBlackout) {
+            macroAssessmentInBlackout = true;
+            macroReason = macro.assessment.reason;
+            res.status(409).json({
+              ok: false,
+              guardBlocked: 'MACRO_BLACKOUT',
+              macroAssessment: macro.assessment,
+              error: macro.assessment.reason,
+            });
+            return;
+          }
+        }
+
+        const propGate = evaluateWorkspacePropEntryGate({
+          ws: activeWs,
+          symbol,
+          inNewsBlackout: macroAssessmentInBlackout,
+          newsReason: macroReason,
+        });
+        if (!propGate.allowed) {
+          res.status(409).json({
+            ok: false,
+            guardBlocked: 'PROP_COMPLIANCE_LOCK',
+            propReport: propGate.report,
+            error: propGate.reasons.join(' | '),
+          });
+          return;
+        }
+      }
+
       const { position, workspace } = openPaperPositionInWorkspace({
         symbol,
         side,
@@ -1466,14 +1994,75 @@ async function startServer() {
         tp1: Number(req.body?.tp1),
         tp2: Number(req.body?.tp2),
         tp3: req.body?.tp3 !== undefined ? Number(req.body.tp3) : undefined,
-        riskPct: req.body?.riskPct !== undefined ? Number(req.body.riskPct) : undefined,
+        riskPct: resolvedRiskPct,
+        partialTp1Pct: req.body?.partialTp1Pct !== undefined ? Number(req.body.partialTp1Pct) : 50,
         confluenceScore: req.body?.confluenceScore !== undefined ? Number(req.body.confluenceScore) : 8,
         source: (req.body?.source ?? 'MANUAL') as 'AUTONOMOUS_BOSS' | 'SCANNER_SIGNAL' | 'ICT_10_SECTION' | 'MANUAL',
         killzone: req.body?.killzone ? String(req.body.killzone) : undefined,
         rationale: req.body?.rationale ? String(req.body.rationale) : undefined,
       });
 
-      appendCommand('JARVIS', `Opened Paper ${side} ${position.symbol} @ ${position.entryPrice} (SL ${position.stopLoss} | Risk ${position.riskPct}%).`);
+      let updatedWorkspace = workspace;
+      let brokerExecution: NonNullable<typeof position.brokerExecution> | null = null;
+      const routeToLiveBroker = Boolean(req.body?.routeToLiveBroker);
+      const operatorConfirmed = Boolean(req.body?.operatorConfirmed);
+
+      if (routeToLiveBroker) {
+        try {
+          const execRes = await routeGuardedBrokerOrder({
+            adapter: workspace.brokerGuard.adapter,
+            brokerGuard: workspace.brokerGuard,
+            cooldownLocked: workspace.cooldownLocked,
+            maxRiskPct: workspace.maxRiskPct,
+            operatorConfirmed,
+            symbol: position.symbol,
+            side: position.side,
+            entryPrice: position.entryPrice,
+            stopLoss: position.stopLoss,
+            tp1: position.tp1,
+            tp2: position.tp2,
+            units: position.units,
+            riskPct: position.riskPct,
+            riskUsd: position.riskUsd,
+            rationale: position.rationale,
+          });
+          brokerExecution = {
+            adapter: execRes.adapter,
+            mode: execRes.mode,
+            status: execRes.status,
+            externalOrderId: execRes.externalOrderId,
+            mappedSymbol: execRes.mappedSymbol,
+            detail: execRes.detail,
+            executedAtUtc: execRes.executedAtUtc,
+          };
+          updatedWorkspace = attachBrokerExecutionToPosition(workspace.id, position.id, brokerExecution);
+          position.brokerExecution = brokerExecution;
+        } catch (brokerErr) {
+          brokerExecution = {
+            adapter: workspace.brokerGuard.adapter,
+            mode: 'PAPER',
+            status: 'REJECTED',
+            detail: brokerErr instanceof Error ? brokerErr.message : 'Live broker order rejected; kept on Paper Ledger.',
+            executedAtUtc: new Date().toISOString(),
+          };
+          updatedWorkspace = attachBrokerExecutionToPosition(workspace.id, position.id, brokerExecution);
+          position.brokerExecution = brokerExecution;
+        }
+      }
+
+      const openSummary = `Opened ${brokerExecution?.mode === 'LIVE' ? `LIVE (${brokerExecution.adapter}) + ` : ''}Paper ${side} ${position.symbol} @ ${position.entryPrice} (SL ${position.stopLoss} | Risk ${position.riskPct}%).`;
+      appendCommand('JARVIS', openSummary);
+      const latestMetrics = computeWorkspaceCapitalMetrics(updatedWorkspace);
+      broadcastHudEvent('paper:event', {
+        eventType: 'OPEN',
+        workspaceId: updatedWorkspace.id,
+        workspaceName: updatedWorkspace.name,
+        position,
+        summary: openSummary,
+        activeWorkspace: updatedWorkspace,
+        capitalMetrics: latestMetrics,
+        timestampUtc: new Date().toISOString(),
+      });
       void sendTelegramAlert({
         category: 'entryTriggers',
         title: `Paper Trade Opened: ${side} ${position.symbol}`,
@@ -1483,15 +2072,65 @@ async function startServer() {
           `Risk: ${position.riskPct.toFixed(2)}% ($${position.riskUsd})`,
         ],
       });
+      void sendWebPushAlert({
+        category: 'entryTriggers',
+        title: `${brokerExecution?.mode === 'LIVE' ? 'LIVE + ' : ''}Paper Entry: ${side} ${position.symbol}`,
+        body: `Entry ${position.entryPrice} | SL ${position.stopLoss} | TP2 ${position.tp2} (${position.riskPct.toFixed(2)}% risk)`,
+        tag: `open-${position.id}`,
+        url: '/',
+      });
 
       res.json({
         ok: true,
         position,
-        activeWorkspace: workspace,
-        capitalMetrics: computeWorkspaceCapitalMetrics(workspace),
+        brokerExecution,
+        activeWorkspace: updatedWorkspace,
+        capitalMetrics: latestMetrics,
       });
     } catch (err) {
       res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'Failed to open paper position.' });
+    }
+  });
+
+  // Explicit Non-Custodial Guarded Broker Execution Endpoint (DERIV_WS / METAAPI_MT5)
+  app.post('/api/broker/execute', async (req, res) => {
+    try {
+      const ws = getActiveWorkspace();
+      const symbol = normalizeTradingViewSymbol(String(req.body?.symbol ?? '').trim());
+      const side = String(req.body?.side ?? 'LONG').toUpperCase() === 'SHORT' ? 'SHORT' : 'LONG';
+      const entryPrice = Number(req.body?.entryPrice);
+      const stopLoss = Number(req.body?.stopLoss);
+      const tp1 = Number(req.body?.tp1);
+      const tp2 = Number(req.body?.tp2);
+      const riskPct = Number(req.body?.riskPct ?? ws.maxRiskPct);
+      const equity = computeWorkspaceCapitalMetrics(ws).currentEquityUsd;
+      const riskUsd = Number(((equity * riskPct) / 100).toFixed(2));
+      const stopDist = Math.abs(entryPrice - stopLoss);
+      const units = Number((stopDist > 0 ? riskUsd / stopDist : 0).toFixed(4));
+
+      const result = await routeGuardedBrokerOrder({
+        adapter: ws.brokerGuard.adapter,
+        brokerGuard: ws.brokerGuard,
+        cooldownLocked: ws.cooldownLocked,
+        maxRiskPct: ws.maxRiskPct,
+        operatorConfirmed: Boolean(req.body?.operatorConfirmed),
+        symbol,
+        side,
+        entryPrice,
+        stopLoss,
+        tp1,
+        tp2,
+        units,
+        riskPct,
+        riskUsd,
+        rationale: req.body?.rationale ? String(req.body.rationale) : undefined,
+      });
+      res.status(result.status === 'REJECTED' ? 403 : 200).json({ ok: result.executedLive, execution: result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Non-custodial broker routing failed.',
+      });
     }
   });
 
@@ -1501,8 +2140,22 @@ async function startServer() {
       const exitPrice = req.body?.exitPrice !== undefined ? Number(req.body.exitPrice) : undefined;
       const reason = req.body?.reason ? String(req.body.reason) : 'Manual Operator Close';
       const result = closePaperPositionManually(positionId, exitPrice, reason);
+      const closeMetrics = computeWorkspaceCapitalMetrics(result.workspace);
+      const closeSummary = `Closed Paper ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R) -> synced to Journal.`;
 
-      appendCommand('JARVIS', `Closed Paper ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R) -> synced to Journal.`);
+      appendCommand('JARVIS', closeSummary);
+      broadcastHudEvent('paper:event', {
+        eventType: 'CLOSE',
+        workspaceId: result.workspace.id,
+        workspaceName: result.workspace.name,
+        position: result.closedPosition,
+        trade: result.closedTrade,
+        reason,
+        summary: closeSummary,
+        activeWorkspace: result.workspace,
+        capitalMetrics: closeMetrics,
+        timestampUtc: new Date().toISOString(),
+      });
       void sendTelegramAlert({
         category: 'tpSlHits',
         title: `Paper Trade Closed: ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R)`,
@@ -1511,11 +2164,18 @@ async function startServer() {
           `Exit: ${result.closedTrade.actualExit} | Net: $${result.closedPosition.realizedUsd ?? 0}`,
         ],
       });
+      void sendWebPushAlert({
+        category: 'tpSlHits',
+        title: `Trade Closed: ${result.closedPosition.symbol} (${result.closedTrade.rMultiple}R)`,
+        body: `${reason} · Exit ${result.closedTrade.actualExit}`,
+        tag: `close-${result.closedPosition.id}`,
+        url: '/',
+      });
 
       res.json({
         ok: true,
         activeWorkspace: result.workspace,
-        capitalMetrics: computeWorkspaceCapitalMetrics(result.workspace),
+        capitalMetrics: closeMetrics,
         trades: result.workspace.trades,
         ruleWeights: result.workspace.ruleWeights,
         stats: computeJournalStats(result.workspace.trades),
@@ -1531,21 +2191,41 @@ async function startServer() {
       const openSymbols = Array.from(
         new Set(ws.paperPositions.filter((p) => p.status === 'OPEN').map((p) => p.symbol)),
       );
-      const pricesBySymbol: Record<string, number> = {};
+      const feedBySymbol: Record<string, LiveSymbolEvaluationInput> = {};
       await Promise.all(
         openSymbols.map(async (sym) => {
-          const feed = await fetchLiveOhlcvCandles(sym, '5M').catch(() => null);
+          const feed1m = await fetchLiveOhlcvCandles(sym, '1M').catch(() => null);
+          const feed =
+            feed1m && feed1m.ok && feed1m.candles.length > 0
+              ? feed1m
+              : await fetchLiveOhlcvCandles(sym, '5M').catch(() => null);
           if (feed?.ok && feed.metrics) {
-            pricesBySymbol[sym] = feed.metrics.lastClose;
+            feedBySymbol[sym] = {
+              markPrice: feed.metrics.lastClose,
+              recentCandles: feed.candles.slice(-24),
+            };
           }
         }),
       );
-      const evalRes = evaluateAllWorkspacesPaperPositions(pricesBySymbol);
+      const evalRes = evaluateAllWorkspacesPaperPositions(feedBySymbol);
       const updated = getActiveWorkspace();
+      const metrics = computeWorkspaceCapitalMetrics(updated);
+      broadcastHudEvent('price:tick', {
+        ticks: Object.entries(feedBySymbol).map(([symbol, f]) => ({
+          symbol,
+          price: typeof f === 'number' ? f : f.markPrice,
+          source: 'mark-to-market',
+          timestampUtc: new Date().toISOString(),
+        })),
+        workspaceId: updated.id,
+        openPositions: updated.paperPositions.filter((p) => p.status === 'OPEN'),
+        capitalMetrics: metrics,
+        timestampUtc: new Date().toISOString(),
+      });
       res.json({
         ok: true,
         activeWorkspace: updated,
-        capitalMetrics: computeWorkspaceCapitalMetrics(updated),
+        capitalMetrics: metrics,
         trades: updated.trades,
         stats: computeJournalStats(updated.trades),
         ...evalRes,
@@ -1584,6 +2264,7 @@ async function startServer() {
       lastCycleUtc: hub.lastCycleUtc,
       autonomousFeedLog: hub.autonomousFeedLog,
       ruleWeights: ws.ruleWeights,
+      trackedWatchlist: getAllTrackedWatchlistSpecs(),
     });
   });
 
@@ -1600,6 +2281,12 @@ async function startServer() {
           req.body?.sdTargetLevel === '-1.0' || req.body?.sdTargetLevel === '-2.5'
             ? req.body.sdTargetLevel
             : '-2.0',
+        spreadBps: req.body?.spreadBps !== undefined ? Number(req.body.spreadBps) : undefined,
+        slippageBps: req.body?.slippageBps !== undefined ? Number(req.body.slippageBps) : undefined,
+        partialExitAtTp1Pct:
+          req.body?.partialExitAtTp1Pct !== undefined
+            ? Number(req.body.partialExitAtTp1Pct)
+            : undefined,
       });
       res.json(result);
     } catch (err) {
@@ -1690,7 +2377,80 @@ async function startServer() {
     });
   });
 
+  // Native Browser / PWA Web Push Notifications (VAPID)
+  app.get('/api/push/config', (_req, res) => {
+    res.json({ ok: true, webPush: getPublicWebPushStatus() });
+  });
+
+  app.post('/api/push/subscribe', (req, res) => {
+    try {
+      const sub = req.body?.subscription ?? req.body;
+      const webPush = saveWebPushSubscription({
+        endpoint: String(sub?.endpoint ?? ''),
+        expirationTime: typeof sub?.expirationTime === 'number' ? sub.expirationTime : null,
+        keys: {
+          p256dh: String(sub?.keys?.p256dh ?? ''),
+          auth: String(sub?.keys?.auth ?? ''),
+        },
+        deviceLabel: req.body?.deviceLabel ? String(req.body.deviceLabel) : undefined,
+      });
+      res.json({ ok: true, webPush });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to register Web Push subscription.',
+      });
+    }
+  });
+
+  app.post('/api/push/unsubscribe', (req, res) => {
+    try {
+      const endpoint = String(req.body?.endpoint ?? '').trim();
+      const webPush = removeWebPushSubscription(endpoint);
+      res.json({ ok: true, webPush });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to unsubscribe Web Push device.',
+      });
+    }
+  });
+
+  app.post('/api/push/toggles', (req, res) => {
+    try {
+      const webPush = updateWebPushSettings({
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined,
+        toggles: req.body?.toggles as Partial<WebPushToggles> | undefined,
+      });
+      res.json({ ok: true, webPush });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to update Web Push preferences.',
+      });
+    }
+  });
+
+  app.post('/api/push/test', async (_req, res) => {
+    const ny = getNyKillzoneStatus();
+    const result = await sendWebPushAlert({
+      category: 'test',
+      title: 'JARVIS Command Center Web Push Ping',
+      body: `NY ${ny.nyTime} (${ny.killzone}) · ${getActiveWorkspace().name} push channel active.`,
+      tag: 'jarvis-test-ping',
+      url: '/',
+    });
+    res.status(result.ok ? 200 : 400).json({
+      ...result,
+      webPush: getPublicWebPushStatus(),
+    });
+  });
+
   // Real Chart Computer-Use Pixel Observer (Weltrade / TradingView cross-origin screenshot)
+  app.get('/api/vision/chart-capture/status', (_req, res) => {
+    res.json({ ok: true, pool: getChartChromiumPoolStatus() });
+  });
+
   app.get('/api/vision/chart-capture', async (req, res) => {
     try {
       const symbol = String(req.query.symbol ?? 'CAPITALCOM:US100');
@@ -1765,6 +2525,29 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'TTS synthesis failed.',
       });
     }
+  });
+
+  // Prevent any /api/* request from falling through to HTML SPA index or Express HTML errors
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string };
+    const status = errObj?.status ?? errObj?.statusCode ?? (errObj?.type === 'entity.too.large' ? 413 : 500);
+    if (req.path.startsWith('/api/') || status === 413 || errObj?.type === 'entity.parse.failed') {
+      const msg =
+        status === 413
+          ? 'Request payload too large. Capture fewer timeframes or smaller screenshots.'
+          : errObj?.message || 'Unexpected server error.';
+      res.status(status).json({ ok: false, error: msg });
+      return;
+    }
+    next(err);
   });
 
   const httpServer = http.createServer(app);

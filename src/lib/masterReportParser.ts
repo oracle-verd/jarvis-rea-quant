@@ -284,7 +284,7 @@ export function parseMasterStandardReport(rawMarkdown: string): ParsedMasterRepo
   }
 
   const statusMatch = normalized.match(
-    /Current Operational Status:\*{0,2}\s*\*{0,2}(\[[^\]]+\]|EXECUTE MARKET BUY|EXECUTE MARKET SELL|LIMIT ORDER PENDING|NO_TRADE_WAIT|MARKET BUY|MARKET SELL|STANDBY[^\n]*)/i,
+    /Current Operational Status:\*{0,2}\s*\*{0,2}(\[[^\]]+\]|EXECUTE MARKET BUY|EXECUTE MARKET SELL|BUY LIMIT PENDING|SELL LIMIT PENDING|CONDITIONAL TRIGGER|LIMIT ORDER PENDING|NO_TRADE_WAIT|MARKET BUY|MARKET SELL|STANDBY[^\n]*)/i,
   );
   const operationalStatus = statusMatch
     ? statusMatch[1].replace(/^\*+|\*+$/g, '').trim().toUpperCase()

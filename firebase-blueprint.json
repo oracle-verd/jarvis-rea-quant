@@ -114,6 +114,177 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "VaultTradeRecord": {
+      "title": "VaultTradeRecord",
+      "description": "Scalable subcollection record storing individual closed or historical execution journal entries.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this trade record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Trading workspace ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Traded market symbol.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "createdAtUtc": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp when the trade was recorded.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "rMultiple": {
+          "type": "number",
+          "description": "Realized R-multiple outcome."
+        },
+        "payloadMap": {
+          "type": "object",
+          "description": "Structured trade attribution and execution telemetry."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "workspaceId",
+        "symbol",
+        "createdAtUtc",
+        "rMultiple",
+        "payloadMap",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultPaperPositionRecord": {
+      "title": "VaultPaperPositionRecord",
+      "description": "Scalable subcollection record storing individual open or closed paper/live-mirrored positions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this position record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Trading workspace ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Traded market symbol.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["OPEN", "CLOSED"],
+          "description": "Position lifecycle state."
+        },
+        "openedAtUtc": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp when position opened.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "payloadMap": {
+          "type": "object",
+          "description": "Structured position parameters, SL/TP levels, and broker execution receipt."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "workspaceId",
+        "symbol",
+        "status",
+        "openedAtUtc",
+        "payloadMap",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultDossierRecord": {
+      "title": "VaultDossierRecord",
+      "description": "Scalable subcollection record storing per-asset Smart Money Radar dossier history.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID owning this asset dossier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "Tracked asset symbol.",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "updatedAtUtc": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp of latest Smart Money Radar cycle.",
+          "minLength": 10,
+          "maxLength": 40
+        },
+        "payloadMap": {
+          "type": "object",
+          "description": "Structured IPDA PO3 narrative, liquidity sweep logs, and multi-timeframe notes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when document was updated."
+        }
+      },
+      "required": [
+        "ownerId",
+        "symbol",
+        "updatedAtUtc",
+        "payloadMap",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -123,7 +294,19 @@
     },
     "/users/{userId}/vaultShards/{shardId}": {
       "schema": { "$ref": "#/entities/VaultShard" },
-      "description": "Partitioned durable vault shards holding running paper trades, workspaces, IPDA dossiers, learned weights, routines, and long-term memory."
+      "description": "Partitioned durable vault shards holding workspaces, metadata, learned weights, routines, and long-term memory."
+    },
+    "/users/{userId}/trades/{tradeId}": {
+      "schema": { "$ref": "#/entities/VaultTradeRecord" },
+      "description": "Unbounded subcollection storing per-trade execution journal records."
+    },
+    "/users/{userId}/paperPositions/{positionId}": {
+      "schema": { "$ref": "#/entities/VaultPaperPositionRecord" },
+      "description": "Unbounded subcollection storing per-position paper and guarded live execution records."
+    },
+    "/users/{userId}/dossiers/{symbolKey}": {
+      "schema": { "$ref": "#/entities/VaultDossierRecord" },
+      "description": "Per-symbol subcollection storing Smart Money Radar dossiers beyond the single-document limit."
     }
   }
 }

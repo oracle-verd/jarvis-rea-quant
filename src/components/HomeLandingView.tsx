@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -18,9 +18,11 @@ import {
   ShieldCheck,
   Terminal,
   Volume2,
+  Zap,
 } from 'lucide-react';
 import alpineBackdrop from '../assets/images/alphachaser_alpine_mist_1796455334853.jpg';
 import { JarvisVoiceName, VOICE_PROFILES, VoiceStatus, WakeWordStatus } from '../hooks/useJarvisVoice';
+import { getNyKillzoneStatus } from '../lib/ictDexter';
 import {
   BacktestResult,
   buildJournalRCurve,
@@ -32,6 +34,7 @@ import { MARK57_ACCENTS, Mark57AccentId, Mark57AccentTheme } from '../lib/mark57
 import { HoloVisualMode, Mark57HoloCanvas } from './Mark57HoloCanvas';
 import { NonCustodialReadinessSection } from './NonCustodialReadinessSection';
 import { EquityCurveChart, RiskAllocationDonut } from './OverviewPulseCharts';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import {
   ArtifactSummary,
   BrokerAdapterEnvStatus,
@@ -113,6 +116,38 @@ function formatUptime(sec: number): string {
   const m = Math.floor((sec % 3600) / 60);
   const s = sec % 60;
   return h > 0 ? `${h}h ${m}m` : `${m}m ${s}s`;
+}
+
+function LocalNySessionCard({
+  initialClock,
+  telemetry,
+}: {
+  initialClock: { nyTime: string; killzone: string; isActiveWindow: boolean };
+  telemetry: HostTelemetrySnapshot | null;
+}) {
+  const [clock, setClock] = useState(initialClock);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      setClock(getNyKillzoneStatus());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
+
+  return (
+    <div className="ac-surface rounded-2xl p-4">
+      <div className="text-[11px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
+        NY Session &amp; Host
+      </div>
+      <div className={`font-display text-xl font-semibold tabular-nums mt-1 ${clock.isActiveWindow ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-amber-500'}`}>
+        {clock.nyTime} NY
+      </div>
+      <div className="text-xs font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5 truncate">
+        {clock.killzone} · {telemetry ? `${telemetry.cpuLoadPct.toFixed(0)}% CPU · ${formatUptime(telemetry.uptimeSec)}` : 'Host ready'}
+      </div>
+    </div>
+  );
 }
 
 const MODES: JarvisMode[] = ['CORE', 'RE-LAB', 'ICT-DEXTER', 'LEARNING'];
@@ -215,6 +250,8 @@ export function HomeLandingView({
 
   return (
     <div className="space-y-6" data-testid="home-landing-view">
+      <SectionGuidePanel sectionId="home" />
+
       {/* AlphaChaser Editorial Hero Stage + Merged Holo Avatar / Reactor */}
       <section className="relative rounded-2xl overflow-hidden border border-black/[0.10] dark:border-white/[0.12] ac-surface">
         <div className="absolute inset-0 pointer-events-none select-none overflow-hidden">
@@ -634,17 +671,7 @@ export function HomeLandingView({
           </div>
         </div>
 
-        <div className="ac-surface rounded-2xl p-4">
-          <div className="text-[11px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
-            NY Session &amp; Host
-          </div>
-          <div className={`font-display text-xl font-semibold tabular-nums mt-1 ${nyClock.isActiveWindow ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-amber-500'}`}>
-            {nyClock.nyTime} NY
-          </div>
-          <div className="text-xs font-mono text-[#646D67] dark:text-[#8E9892] mt-0.5 truncate">
-            {nyClock.killzone} · {telemetry ? `${telemetry.cpuLoadPct.toFixed(0)}% CPU · ${formatUptime(telemetry.uptimeSec)}` : 'Host ready'}
-          </div>
-        </div>
+        <LocalNySessionCard initialClock={nyClock} telemetry={telemetry} />
       </section>
 
       {/* Equity Pulse + Risk Allocation Donut */}
@@ -803,7 +830,26 @@ export function HomeLandingView({
         </div>
 
         {/* Secondary Module Shortcuts Row */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <button
+            type="button"
+            onClick={() => onNavigate('weltrade')}
+            className="ac-surface-muted rounded-xl px-4 py-3 flex items-center justify-between text-left hover:border-[#5DBE8A]/45 cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5">
+              <Zap className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
+              <div>
+                <div className="text-xs font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+                  Weltrade SyntX Fleet
+                </div>
+                <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
+                  All 41 SyntX 24/7 Guides
+                </div>
+              </div>
+            </div>
+            <ArrowRight className="w-3.5 h-3.5 text-[#646D67]" aria-hidden="true" />
+          </button>
+
           <button
             type="button"
             onClick={() => onNavigate('journal')}
@@ -835,7 +881,7 @@ export function HomeLandingView({
                   Core Command Console
                 </div>
                 <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
-                  Reasoning stream &amp; mode orchestrator
+                  Reasoning stream &amp; orchestrator
                 </div>
               </div>
             </div>
@@ -851,7 +897,7 @@ export function HomeLandingView({
               <BrainCircuit className="w-4 h-4 text-[#2A8556] dark:text-[#5DBE8A]" aria-hidden="true" />
               <div>
                 <div className="text-xs font-semibold text-[#161B18] dark:text-[#E8ECE9]">
-                  Memory, Workers &amp; Telegram
+                  Memory, Workers &amp; Alerts
                 </div>
                 <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892]">
                   {telemetry?.activeTasksCount ?? 0} workers · {telemetry?.activeRoutinesCount ?? 0} routines

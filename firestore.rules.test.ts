@@ -14,13 +14,24 @@ test('firestore.rules enforces global deny-all and verified email ownership isol
   assert.match(rulesText, /allow list:\s*if false;/);
 });
 
-test('firestore.rules locks immutable keys, server timestamps, and strict shard IDs matching firebase-blueprint.json', () => {
+test('firestore.rules locks immutable keys, server timestamps, and subcollection schemas matching firebase-blueprint.json', () => {
   assert.ok(blueprint.firestore['/users/{userId}']);
   assert.ok(blueprint.firestore['/users/{userId}/vaultShards/{shardId}']);
+  assert.ok(blueprint.firestore['/users/{userId}/trades/{tradeId}']);
+  assert.ok(blueprint.firestore['/users/{userId}/paperPositions/{positionId}']);
+  assert.ok(blueprint.firestore['/users/{userId}/dossiers/{symbolKey}']);
+
   assert.match(rulesText, /isValidUserVaultProfile\(incoming\(\),\s*userId\)/);
   assert.match(rulesText, /isValidVaultShard\(incoming\(\),\s*userId\)/);
+  assert.match(rulesText, /isValidVaultTradeRecord\(incoming\(\),\s*userId\)/);
+  assert.match(rulesText, /isValidVaultPaperPositionRecord\(incoming\(\),\s*userId\)/);
+  assert.match(rulesText, /isValidVaultDossierRecord\(incoming\(\),\s*userId\)/);
+
   assert.match(rulesText, /incoming\(\)\.ownerId\s*==\s*existing\(\)\.ownerId/);
   assert.match(rulesText, /incoming\(\)\.createdAt\s*==\s*existing\(\)\.createdAt/);
   assert.match(rulesText, /incoming\(\)\.updatedAt\s*==\s*request\.time/);
   assert.match(rulesText, /shardId in \['workspaces', 'dossiers', 'hub'\]/);
+  assert.match(rulesText, /\(resource == null \|\| existing\(\)\.ownerId == request\.auth\.uid\)/);
+  assert.match(rulesText, /data\.payloadVersion <= 999999999999/);
+  assert.match(rulesText, /allow list:\s*if isValidId\(userId\)\s*&& isOwner\(userId\)\s*&& resource\.data\.ownerId == request\.auth\.uid;/);
 });

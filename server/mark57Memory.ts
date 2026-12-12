@@ -155,21 +155,39 @@ export function searchLongTermMemory(query: string): Array<{
   return results.sort((a, b) => b.updatedUtc.localeCompare(a.updatedUtc));
 }
 
-export function formatMemoryForPrompt(): string {
+export function formatMemoryForPrompt(query?: string, charLimit = PROMPT_CORE_CHARS): string {
   const store = readLongTermMemory();
   const lines: string[] = [];
-  let charBudget = PROMPT_CORE_CHARS;
+  let charBudget = Math.max(200, charLimit);
+  const qTokens = (query ?? '')
+    .toLowerCase()
+    .split(/[^a-z0-9_.-]+/)
+    .filter((t) => t.length >= 2);
 
+  const flat: Array<{ cat: MemoryCategory; key: string; entry: MemoryEntry; score: number }> = [];
   for (const cat of MEMORY_CATEGORIES) {
     const entries = Object.entries(store[cat])
       .sort((a, b) => b[1].updatedUtc.localeCompare(a[1].updatedUtc))
       .slice(0, PROMPT_MAX_PER_CATEGORY);
     for (const [k, v] of entries) {
-      const line = `- [${cat}/${k}] ${v.value}`;
-      if (charBudget - line.length < 0) break;
-      lines.push(line);
-      charBudget -= line.length + 1;
+      let score = 0;
+      if (qTokens.length > 0) {
+        const hay = `${cat} ${k} ${v.value}`.toLowerCase();
+        for (const qt of qTokens) {
+          if (hay.includes(qt)) score += 1;
+        }
+      }
+      flat.push({ cat, key: k, entry: v, score });
     }
+  }
+
+  flat.sort((a, b) => b.score - a.score || b.entry.updatedUtc.localeCompare(a.entry.updatedUtc));
+
+  for (const item of flat) {
+    const line = `- [${item.cat}/${item.key}] ${item.entry.value}`;
+    if (charBudget - line.length < 0) break;
+    lines.push(line);
+    charBudget -= line.length + 1;
   }
   return lines.join('\n') || 'None recorded yet.';
 }

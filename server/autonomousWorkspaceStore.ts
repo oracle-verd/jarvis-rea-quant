@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { type Candle } from '../src/lib/ictDexter.ts';
 import {
   classifyQuadrant,
   computeJournalStats,
@@ -8,6 +9,17 @@ import {
   type RuleWeightRecord,
   type TradeRecord,
 } from '../src/lib/learningJournal.ts';
+import { type CorrelationGuardMode } from '../src/lib/quantGuards.ts';
+import {
+  defaultPropRulesForWorkspace,
+  evaluatePropCompliance,
+  evaluatePropEntryGate,
+  PROP_CHALLENGE_PRESETS,
+  type PropChallengePresetId,
+  type PropComplianceReport,
+  type PropEvaluationRules,
+  sanitizePropRules,
+} from '../src/lib/propCompliance.ts';
 import { getDataRoot, readJournal, writeJournal } from './store.ts';
 
 export type BrokerAdapterId = 'PAPER_ONLY' | 'DERIV_WS' | 'METAAPI_MT5' | 'TRADOVATE';
@@ -45,6 +57,9 @@ export interface PaperPosition {
   units: number;
   status: 'OPEN' | 'CLOSED';
   beMoved: boolean;
+  partialTp1Taken?: boolean;
+  partialTp1Pct?: number;
+  lastEvaluatedEpochMs?: number;
   markPrice: number;
   unrealizedR: number;
   unrealizedUsd: number;
@@ -57,6 +72,15 @@ export interface PaperPosition {
   rationale: string;
   openedAtUtc: string;
   closedAtUtc: string | null;
+  brokerExecution?: {
+    adapter: BrokerAdapterId;
+    mode: 'LIVE' | 'PAPER';
+    status: 'FILLED' | 'REJECTED' | 'PAPER_ONLY';
+    externalOrderId?: string;
+    mappedSymbol?: string;
+    detail: string;
+    executedAtUtc: string;
+  };
 }
 
 export interface TradingWorkspace {
@@ -70,6 +94,10 @@ export interface TradingWorkspace {
   cooldownLocked: boolean;
   cooldownReason: string | null;
   agentArmed: boolean;
+  correlationGuardMode?: CorrelationGuardMode;
+  macroBlackoutPauseEnabled?: boolean;
+  propRules?: PropEvaluationRules;
+  peakEquityUsd?: number;
   brokerGuard: BrokerPermissionGuard;
   readinessChecklist: ReadinessStepState[];
   paperPositions: PaperPosition[];
@@ -139,6 +167,8 @@ function buildSeedWorkspaces(): WorkspacesRootFile {
     cooldownLocked: false,
     cooldownReason: null,
     agentArmed: true,
+    propRules: defaultPropRulesForWorkspace('prop-100k', 100_000),
+    peakEquityUsd: 100_000,
     brokerGuard: {
       adapter: 'PAPER_ONLY',
       orderRoutingEnabled: true,
@@ -165,6 +195,8 @@ function buildSeedWorkspaces(): WorkspacesRootFile {
     cooldownLocked: false,
     cooldownReason: null,
     agentArmed: true,
+    propRules: defaultPropRulesForWorkspace('deriv-v75', 10_000),
+    peakEquityUsd: 10_000,
     brokerGuard: {
       adapter: 'PAPER_ONLY',
       orderRoutingEnabled: true,
@@ -223,6 +255,8 @@ function buildSeedWorkspaces(): WorkspacesRootFile {
     cooldownLocked: false,
     cooldownReason: null,
     agentArmed: false,
+    propRules: defaultPropRulesForWorkspace('ny-am-index', 25_000),
+    peakEquityUsd: 25_000,
     brokerGuard: {
       adapter: 'PAPER_ONLY',
       orderRoutingEnabled: true,
@@ -258,6 +292,20 @@ export function readWorkspacesRoot(): WorkspacesRootFile {
       fs.writeFileSync(filePath, JSON.stringify(seeded, null, 2), 'utf8');
       return seeded;
     }
+    parsed.workspaces = parsed.workspaces.map((ws) => {
+      const defaultProp = defaultPropRulesForWorkspace(ws.id, ws.startingCapitalUsd);
+      return {
+        ...ws,
+        correlationGuardMode:
+          ws.correlationGuardMode === 'SPLIT_RISK' ? 'SPLIT_RISK' : 'SINGLE_PER_CLUSTER',
+        macroBlackoutPauseEnabled: ws.macroBlackoutPauseEnabled !== false,
+        propRules: sanitizePropRules(ws.propRules, defaultProp),
+        peakEquityUsd:
+          typeof ws.peakEquityUsd === 'number' && Number.isFinite(ws.peakEquityUsd)
+            ? ws.peakEquityUsd
+            : ws.startingCapitalUsd,
+      };
+    });
     return parsed;
   } catch {
     const seeded = buildSeedWorkspaces();
@@ -382,6 +430,10 @@ export function createWorkspaceAccount(params: {
     cooldownLocked: false,
     cooldownReason: null,
     agentArmed: true,
+    correlationGuardMode: 'SINGLE_PER_CLUSTER',
+    macroBlackoutPauseEnabled: true,
+    propRules: defaultPropRulesForWorkspace(id, safeCapital),
+    peakEquityUsd: safeCapital,
     brokerGuard: {
       adapter: 'PAPER_ONLY',
       orderRoutingEnabled: true,
@@ -414,6 +466,7 @@ export function computeWorkspaceCapitalMetrics(ws: TradingWorkspace): {
   openRiskPct: number;
   availableCapitalUsd: number;
   todayRealizedR: number;
+  propCompliance: PropComplianceReport;
 } {
   const realizedUsd =
     Math.round(
@@ -435,6 +488,19 @@ export function computeWorkspaceCapitalMetrics(ws: TradingWorkspace): {
         .reduce((sum, t) => sum + t.rMultiple, 0) * 100,
     ) / 100;
 
+  const rules = sanitizePropRules(
+    ws.propRules,
+    defaultPropRulesForWorkspace(ws.id, ws.startingCapitalUsd),
+  );
+  const propCompliance = evaluatePropCompliance({
+    startingCapitalUsd: ws.startingCapitalUsd,
+    maxRiskPct: ws.maxRiskPct,
+    currentEquityUsd,
+    peakEquityUsd: ws.peakEquityUsd,
+    trades: ws.trades,
+    rules,
+  });
+
   return {
     startingCapitalUsd: ws.startingCapitalUsd,
     realizedUsd,
@@ -444,6 +510,7 @@ export function computeWorkspaceCapitalMetrics(ws: TradingWorkspace): {
     openRiskPct,
     availableCapitalUsd,
     todayRealizedR,
+    propCompliance,
   };
 }
 
@@ -457,6 +524,7 @@ export function openPaperPositionInWorkspace(params: {
   tp2: number;
   tp3?: number;
   riskPct?: number;
+  partialTp1Pct?: number;
   confluenceScore?: number;
   source?: PaperPosition['source'];
   killzone?: string;
@@ -486,6 +554,10 @@ export function openPaperPositionInWorkspace(params: {
   const riskUsd = Math.round(capital * (safeRiskPct / 100) * 100) / 100;
   const stopDist = Math.abs(entry - sl);
   const units = Math.round((riskUsd / stopDist) * 10000) / 10000;
+  const safePartialPct =
+    typeof params.partialTp1Pct === 'number' && Number.isFinite(params.partialTp1Pct)
+      ? Math.max(0, Math.min(80, Math.round(params.partialTp1Pct)))
+      : 0;
 
   const pos: PaperPosition = {
     id: `pos-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
@@ -502,6 +574,8 @@ export function openPaperPositionInWorkspace(params: {
     units,
     status: 'OPEN',
     beMoved: false,
+    partialTp1Taken: false,
+    partialTp1Pct: safePartialPct,
     markPrice: entry,
     unrealizedR: 0,
     unrealizedUsd: 0,
@@ -522,15 +596,33 @@ export function openPaperPositionInWorkspace(params: {
   return { position: pos, workspace: ws };
 }
 
+function getCandleEpochMs(c: Candle): number | null {
+  if (typeof c.epochMs === 'number' && Number.isFinite(c.epochMs)) return c.epochMs;
+  const parsed = Date.parse(c.timestamp);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function computeCompositeR(pos: PaperPosition, price: number): number {
+  const initialDist = Math.max(Math.abs(pos.entryPrice - pos.initialStopLoss), 1e-9);
+  const signed = pos.side === 'LONG' ? price - pos.entryPrice : pos.entryPrice - price;
+  const rawR = signed / initialDist;
+  const tp1Pct = pos.partialTp1Pct ?? 0;
+  if (pos.partialTp1Taken && tp1Pct > 0 && tp1Pct < 100) {
+    const f1 = tp1Pct / 100;
+    const tp1Signed = pos.side === 'LONG' ? pos.tp1 - pos.entryPrice : pos.entryPrice - pos.tp1;
+    const tp1R = tp1Signed / initialDist;
+    return Math.round((tp1R * f1 + rawR * (1 - f1)) * 100) / 100;
+  }
+  return Math.round(rawR * 100) / 100;
+}
+
 function finalizePositionClose(
   ws: TradingWorkspace,
   pos: PaperPosition,
   exitPrice: number,
   reason: string,
 ): { closedTrade: TradeRecord; cooldownTriggered: boolean } {
-  const initialDist = Math.max(Math.abs(pos.entryPrice - pos.initialStopLoss), 1e-9);
-  const signedDelta = pos.side === 'LONG' ? exitPrice - pos.entryPrice : pos.entryPrice - exitPrice;
-  const rMultiple = Math.round((signedDelta / initialDist) * 100) / 100;
+  const rMultiple = computeCompositeR(pos, exitPrice);
   const realizedUsd = Math.round(pos.riskUsd * rMultiple * 100) / 100;
 
   pos.status = 'CLOSED';
@@ -576,11 +668,22 @@ function finalizePositionClose(
 
   ws.trades.unshift(closedTrade);
   const metrics = computeWorkspaceCapitalMetrics(ws);
+  ws.peakEquityUsd = Math.max(ws.peakEquityUsd ?? ws.startingCapitalUsd, metrics.propCompliance.peakEquityUsd);
+
   let cooldownTriggered = false;
   if (metrics.todayRealizedR <= ws.dailyLossLockR && !ws.cooldownLocked) {
     ws.cooldownLocked = true;
     ws.agentArmed = false;
     ws.cooldownReason = `Daily realized drawdown (${metrics.todayRealizedR}R) breached ${ws.dailyLossLockR}R cap.`;
+    cooldownTriggered = true;
+  } else if (
+    metrics.propCompliance.trailingBreached ||
+    metrics.propCompliance.maxTotalBreached
+  ) {
+    ws.cooldownLocked = true;
+    ws.agentArmed = false;
+    ws.cooldownReason =
+      metrics.propCompliance.activeWarnings[0] ?? 'Prop drawdown limit breached.';
     cooldownTriggered = true;
   }
 
@@ -608,7 +711,16 @@ export function closePaperPositionManually(
   return { workspace: ws, closedPosition: pos, closedTrade };
 }
 
-export function evaluateAllWorkspacesPaperPositions(livePricesBySymbol: Record<string, number>): {
+export type LiveSymbolEvaluationInput =
+  | number
+  | {
+      markPrice: number;
+      recentCandles?: Candle[];
+    };
+
+export function evaluateAllWorkspacesPaperPositions(
+  liveFeedBySymbol: Record<string, LiveSymbolEvaluationInput>,
+): {
   closedEvents: Array<{ workspaceName: string; position: PaperPosition; trade: TradeRecord }>;
   beEvents: Array<{ workspaceName: string; position: PaperPosition }>;
   cooldownEvents: Array<{ workspaceName: string; reason: string }>;
@@ -622,14 +734,87 @@ export function evaluateAllWorkspacesPaperPositions(livePricesBySymbol: Record<s
   for (const ws of root.workspaces) {
     for (const pos of ws.paperPositions) {
       if (pos.status !== 'OPEN') continue;
-      const livePrice = livePricesBySymbol[pos.symbol];
+      const rawFeed = liveFeedBySymbol[pos.symbol];
+      if (rawFeed === undefined) continue;
+
+      const livePrice = typeof rawFeed === 'number' ? rawFeed : rawFeed.markPrice;
+      const recentCandles = typeof rawFeed === 'number' ? [] : rawFeed.recentCandles ?? [];
       if (!Number.isFinite(livePrice) || livePrice <= 0) continue;
 
       dirty = true;
+      const openedMs = Date.parse(pos.openedAtUtc) || 0;
+      const minCandleMs = Math.max(openedMs, pos.lastEvaluatedEpochMs ?? 0);
+
+      const relevantCandles = recentCandles
+        .filter((c) => {
+          const cMs = getCandleEpochMs(c);
+          return cMs === null || cMs >= minCandleMs;
+        })
+        .sort((a, b) => (getCandleEpochMs(a) ?? 0) - (getCandleEpochMs(b) ?? 0));
+
+      for (const candle of relevantCandles) {
+        if (pos.status !== 'OPEN') break;
+        const cMs = getCandleEpochMs(candle);
+        if (candle.close > 0) {
+          pos.markPrice = candle.close;
+        }
+
+        // Conservative stop-first intrabar wick check
+        const slWicked =
+          pos.side === 'LONG' ? candle.low <= pos.stopLoss : candle.high >= pos.stopLoss;
+        if (slWicked) {
+          const res = finalizePositionClose(
+            ws,
+            pos,
+            pos.stopLoss,
+            pos.beMoved
+              ? 'Breakeven Shield Triggered (Intrabar Wick)'
+              : 'Stop Loss Hit (Intrabar Wick)',
+          );
+          if (cMs !== null) pos.lastEvaluatedEpochMs = cMs;
+          closedEvents.push({ workspaceName: ws.name, position: pos, trade: res.closedTrade });
+          if (res.cooldownTriggered && ws.cooldownReason) {
+            cooldownEvents.push({ workspaceName: ws.name, reason: ws.cooldownReason });
+          }
+          break;
+        }
+
+        let justMovedToBe = false;
+        const tp1Wicked =
+          pos.side === 'LONG' ? candle.high >= pos.tp1 : candle.low <= pos.tp1;
+        if (tp1Wicked && !pos.beMoved) {
+          pos.beMoved = true;
+          pos.stopLoss = pos.entryPrice;
+          if (pos.partialTp1Pct && pos.partialTp1Pct > 0) {
+            pos.partialTp1Taken = true;
+          }
+          justMovedToBe = true;
+          beEvents.push({ workspaceName: ws.name, position: pos });
+        }
+
+        const tp2Wicked =
+          pos.side === 'LONG' ? candle.high >= pos.tp2 : candle.low <= pos.tp2;
+        if (!justMovedToBe && tp2Wicked) {
+          const res = finalizePositionClose(
+            ws,
+            pos,
+            pos.tp2,
+            'TP2 (-2.0 SD Target Hit · Intrabar Wick)',
+          );
+          if (cMs !== null) pos.lastEvaluatedEpochMs = cMs;
+          closedEvents.push({ workspaceName: ws.name, position: pos, trade: res.closedTrade });
+          break;
+        }
+
+        if (cMs !== null) {
+          pos.lastEvaluatedEpochMs = cMs;
+        }
+      }
+
+      if (pos.status !== 'OPEN') continue;
+
       pos.markPrice = livePrice;
-      const initialDist = Math.max(Math.abs(pos.entryPrice - pos.initialStopLoss), 1e-9);
-      const signed = pos.side === 'LONG' ? livePrice - pos.entryPrice : pos.entryPrice - livePrice;
-      pos.unrealizedR = Math.round((signed / initialDist) * 100) / 100;
+      pos.unrealizedR = computeCompositeR(pos, livePrice);
       pos.unrealizedUsd = Math.round(pos.riskUsd * pos.unrealizedR * 100) / 100;
 
       // Conservative stop-first mark check
@@ -648,15 +833,20 @@ export function evaluateAllWorkspacesPaperPositions(livePricesBySymbol: Record<s
         continue;
       }
 
+      let justMovedToBeMark = false;
       const tp1Hit = pos.side === 'LONG' ? livePrice >= pos.tp1 : livePrice <= pos.tp1;
       if (tp1Hit && !pos.beMoved) {
         pos.beMoved = true;
         pos.stopLoss = pos.entryPrice;
+        if (pos.partialTp1Pct && pos.partialTp1Pct > 0) {
+          pos.partialTp1Taken = true;
+        }
+        justMovedToBeMark = true;
         beEvents.push({ workspaceName: ws.name, position: pos });
       }
 
       const tp2Hit = pos.side === 'LONG' ? livePrice >= pos.tp2 : livePrice <= pos.tp2;
-      if (tp2Hit) {
+      if (!justMovedToBeMark && tp2Hit) {
         const res = finalizePositionClose(ws, pos, pos.tp2, 'TP2 (-2.0 SD Target Hit)');
         closedEvents.push({ workspaceName: ws.name, position: pos, trade: res.closedTrade });
       }
@@ -670,6 +860,68 @@ export function evaluateAllWorkspacesPaperPositions(livePricesBySymbol: Record<s
   }
 
   return { closedEvents, beEvents, cooldownEvents };
+}
+
+export function updateWorkspaceQuantGuardSettings(params: {
+  correlationGuardMode?: CorrelationGuardMode;
+  macroBlackoutPauseEnabled?: boolean;
+}): TradingWorkspace {
+  const root = readWorkspacesRoot();
+  const ws = root.workspaces.find((w) => w.id === root.activeWorkspaceId) ?? root.workspaces[0];
+  if (params.correlationGuardMode === 'SINGLE_PER_CLUSTER' || params.correlationGuardMode === 'SPLIT_RISK') {
+    ws.correlationGuardMode = params.correlationGuardMode;
+  }
+  if (typeof params.macroBlackoutPauseEnabled === 'boolean') {
+    ws.macroBlackoutPauseEnabled = params.macroBlackoutPauseEnabled;
+  }
+  writeWorkspacesRoot(root);
+  return ws;
+}
+
+export function updateWorkspacePropRules(params: {
+  presetId?: PropChallengePresetId;
+  rules?: Partial<PropEvaluationRules>;
+}): TradingWorkspace {
+  const root = readWorkspacesRoot();
+  const ws = root.workspaces.find((w) => w.id === root.activeWorkspaceId) ?? root.workspaces[0];
+  const fallback = sanitizePropRules(
+    ws.propRules,
+    defaultPropRulesForWorkspace(ws.id, ws.startingCapitalUsd),
+  );
+
+  if (params.presetId && params.presetId !== 'CUSTOM') {
+    const preset = PROP_CHALLENGE_PRESETS.find((p) => p.id === params.presetId);
+    if (preset) {
+      ws.propRules = sanitizePropRules(params.rules, preset.rules);
+      writeWorkspacesRoot(root);
+      return ws;
+    }
+  }
+
+  ws.propRules = sanitizePropRules(params.rules, fallback);
+  writeWorkspacesRoot(root);
+  return ws;
+}
+
+export function evaluateWorkspacePropEntryGate(params: {
+  ws: TradingWorkspace;
+  symbol: string;
+  inNewsBlackout?: boolean;
+  newsReason?: string;
+}): { allowed: boolean; reasons: string[]; warnings: string[]; report: PropComplianceReport } {
+  const metrics = computeWorkspaceCapitalMetrics(params.ws);
+  const rules = sanitizePropRules(
+    params.ws.propRules,
+    defaultPropRulesForWorkspace(params.ws.id, params.ws.startingCapitalUsd),
+  );
+  const gate = evaluatePropEntryGate({
+    report: metrics.propCompliance,
+    rules,
+    symbol: params.symbol,
+    inNewsBlackout: params.inNewsBlackout,
+    newsReason: params.newsReason,
+  });
+  return { ...gate, report: metrics.propCompliance };
 }
 
 export function setWorkspaceAgentPauseOrCooldown(params: {
@@ -726,12 +978,29 @@ export function updateWorkspaceBrokerGuard(params: {
   return ws;
 }
 
+export function attachBrokerExecutionToPosition(
+  workspaceId: string,
+  positionId: string,
+  execution: NonNullable<PaperPosition['brokerExecution']>,
+): TradingWorkspace {
+  const root = readWorkspacesRoot();
+  const ws = root.workspaces.find((w) => w.id === workspaceId) ?? root.workspaces[0];
+  const pos = ws.paperPositions.find((p) => p.id === positionId);
+  if (pos) {
+    pos.brokerExecution = execution;
+    writeWorkspacesRoot(root);
+  }
+  return ws;
+}
+
 export function getBrokerAdapterEnvStatus(): Array<{
   adapter: BrokerAdapterId;
   label: string;
   configuredOnServer: boolean;
   detail: string;
 }> {
+  const hasDeriv = Boolean(process.env.DERIV_API_TOKEN?.trim());
+  const hasMetaApi = Boolean(process.env.METAAPI_TOKEN?.trim() && process.env.METAAPI_ACCOUNT_ID?.trim());
   return [
     {
       adapter: 'PAPER_ONLY',
@@ -742,18 +1011,18 @@ export function getBrokerAdapterEnvStatus(): Array<{
     {
       adapter: 'DERIV_WS',
       label: 'Deriv WebSocket API (V75 / Synthetics)',
-      configuredOnServer: Boolean(process.env.DERIV_API_TOKEN?.trim()),
-      detail: process.env.DERIV_API_TOKEN?.trim()
-        ? 'DERIV_API_TOKEN detected server-side (trade-only scope enforced).'
+      configuredOnServer: hasDeriv,
+      detail: hasDeriv
+        ? 'DERIV_API_TOKEN detected server-side (trade-only scope & hard SL enforced).'
         : 'Server env DERIV_API_TOKEN not set — running Paper Ledger fallback.',
     },
     {
       adapter: 'METAAPI_MT5',
       label: 'MetaApi / MT5 Cloud Bridge',
-      configuredOnServer: Boolean(process.env.METAAPI_TOKEN?.trim()),
-      detail: process.env.METAAPI_TOKEN?.trim()
-        ? 'METAAPI_TOKEN detected server-side.'
-        : 'Server env METAAPI_TOKEN not set — running Paper Ledger fallback.',
+      configuredOnServer: hasMetaApi,
+      detail: hasMetaApi
+        ? 'METAAPI_TOKEN & METAAPI_ACCOUNT_ID detected server-side.'
+        : 'Server env METAAPI_TOKEN + METAAPI_ACCOUNT_ID required for live MT5 bridge — running Paper Ledger fallback.',
     },
     {
       adapter: 'TRADOVATE',

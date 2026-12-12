@@ -72,6 +72,14 @@ export function Mark57HoloCanvas({
     const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches ?? false;
     let rafId = 0;
     const startMs = performance.now();
+    let lastDrawMs = 0;
+    let disposed = false;
+
+    function getTier(): 'lite' | 'balanced' | 'full' {
+      const t = document.documentElement.dataset.perfTier;
+      if (t === 'lite' || t === 'balanced') return t;
+      return 'full';
+    }
 
     function drawReactorLayers(
       c: CanvasRenderingContext2D,
@@ -348,7 +356,21 @@ export function Mark57HoloCanvas({
     }
 
     function drawFrame(nowMs: number) {
-      if (!canvas || !ctx) return;
+      if (disposed || !canvas || !ctx) return;
+
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        rafId = window.requestAnimationFrame(drawFrame);
+        return;
+      }
+
+      const tier = getTier();
+      const targetIntervalMs = tier === 'lite' ? 42 : tier === 'balanced' ? 24 : 16;
+      if (!reducedMotion && lastDrawMs > 0 && nowMs - lastDrawMs < targetIntervalMs) {
+        rafId = window.requestAnimationFrame(drawFrame);
+        return;
+      }
+      lastDrawMs = nowMs;
+
       const {
         mode: activeMode,
         size: activeSize,
@@ -359,11 +381,14 @@ export function Mark57HoloCanvas({
         liveOutputTranscript: transcript,
       } = propsRef.current;
 
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const maxDpr = tier === 'lite' ? 1.25 : 2;
+      const dpr = Math.min(maxDpr, window.devicePixelRatio || 1);
       const cssSize = activeSize === 'hero' ? 348 : 152;
-      if (canvas.width !== cssSize * dpr || canvas.height !== cssSize * dpr) {
-        canvas.width = cssSize * dpr;
-        canvas.height = cssSize * dpr;
+      const targetW = Math.round(cssSize * dpr);
+      const targetH = Math.round(cssSize * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
 
       ctx.save();
@@ -468,6 +493,7 @@ export function Mark57HoloCanvas({
 
     rafId = window.requestAnimationFrame(drawFrame);
     return () => {
+      disposed = true;
       if (rafId) window.cancelAnimationFrame(rafId);
     };
   }, []);

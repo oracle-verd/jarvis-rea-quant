@@ -116,6 +116,7 @@ export function computeSdOverlayGeometry(params: {
   candles: Candle[];
   analysis: IctSetupAnalysis | null;
   dossier?: TimeframeIctDossier | null;
+  fourHourOpen?: number | null;
   precision?: number;
   width?: number;
   height?: number;
@@ -124,6 +125,7 @@ export function computeSdOverlayGeometry(params: {
     candles,
     analysis,
     dossier = null,
+    fourHourOpen = null,
     precision = 2,
     width = 860,
     height = 380,
@@ -201,8 +203,10 @@ export function computeSdOverlayGeometry(params: {
   if (analysis?.dexterlabSd) {
     considerPrice(analysis.dexterlabSd.ote705);
     considerPrice(analysis.dexterlabSd.sdNeg1_0);
+    considerPrice(analysis.dexterlabSd.sdNeg1_5);
     considerPrice(analysis.dexterlabSd.sdNeg2_0);
   }
+  considerPrice(fourHourOpen);
 
   const rawMin = Math.min(...visiblePrices);
   const rawMax = Math.max(...visiblePrices);
@@ -402,6 +406,15 @@ export function computeSdOverlayGeometry(params: {
       strokeWidth: 1.35,
     },
     {
+      id: '4h_open',
+      label: '4H OPEN',
+      shortTag: '4H OPEN',
+      price: fourHourOpen,
+      color: '#fbbf24',
+      dash: '6 3',
+      strokeWidth: 1.25,
+    },
+    {
       id: 'sd1',
       label: '-1.0 SD',
       shortTag: '-1.0 SD',
@@ -409,6 +422,15 @@ export function computeSdOverlayGeometry(params: {
       color: '#38bdf8',
       dash: '3 3',
       strokeWidth: 1.2,
+    },
+    {
+      id: 'sd15',
+      label: '-1.5 SD',
+      shortTag: '-1.5 SD',
+      price: sd?.sdNeg1_5,
+      color: '#06b6d4',
+      dash: '4 3',
+      strokeWidth: 1.15,
     },
     {
       id: 'sd2',

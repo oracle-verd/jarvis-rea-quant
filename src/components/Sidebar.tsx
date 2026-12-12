@@ -11,6 +11,7 @@ import {
   Radar,
   ShieldCheck,
   Terminal,
+  Zap,
 } from 'lucide-react';
 import { NavSection, TradingWorkspace, WorkspaceSummaryItem } from './types';
 
@@ -31,12 +32,14 @@ interface SidebarProps {
   expectancyR: number;
   activeTasksCount?: number;
   activeRoutinesCount?: number;
+  isMobileLayout?: boolean;
 }
 
 const TRADING_NAV: { id: NavSection; label: string; subtitle: string; icon: typeof Terminal }[] = [
   { id: 'home', label: 'Overview', subtitle: 'Holo Core & Pulse', icon: Home },
-  { id: 'scanner', label: 'Killzone Scanner', subtitle: '01/SCAN & Paper Desk', icon: Radar },
+  { id: 'scanner', label: 'Killzone & Asset Radar', subtitle: 'Tracked Assets & Paper Desk', icon: Radar },
   { id: 'ict', label: 'ICT + DexterLab', subtitle: 'TradingView & 10-Sec IPDA', icon: Activity },
+  { id: 'weltrade', label: 'Weltrade SyntX Fleet', subtitle: 'All 41 SyntX Always-On', icon: Zap },
   { id: 'backtest', label: 'Backtest & AI Lab', subtitle: 'Real History & Self-Train', icon: FlaskConical },
   { id: 'journal', label: 'Learning Journal', subtitle: 'Attribution & R-Curve', icon: BookOpen },
 ];
@@ -60,6 +63,7 @@ export function Sidebar({
   expectancyR,
   activeTasksCount = 0,
   activeRoutinesCount = 0,
+  isMobileLayout = false,
 }: SidebarProps) {
   const [wsOpen, setWsOpen] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
@@ -87,29 +91,29 @@ export function Sidebar({
   }
 
   return (
-    <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-black/[0.08] dark:border-white/[0.08] bg-[#F1F3F1] dark:bg-[#101512] flex flex-col justify-between transition-colors duration-200">
+    <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-black/[0.08] dark:border-white/[0.08] bg-[#F1F3F1] dark:bg-[#101512] flex flex-col justify-between transition-colors duration-200 safe-pt lg:pt-0">
       <div>
         {/* Brand Header */}
         <button
           type="button"
           onClick={() => onSelectSection('home')}
-          className="w-full px-5 py-4 border-b border-black/[0.08] dark:border-white/[0.08] flex items-center gap-2.5 text-left hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
+          className="w-full px-4 md:px-5 py-3 md:py-4 border-b border-black/[0.08] dark:border-white/[0.08] flex items-center gap-2.5 text-left hover:bg-black/[0.03] dark:hover:bg-white/[0.03] transition-colors cursor-pointer"
         >
           <div className="w-8 h-8 rounded-lg bg-[#1C211E] dark:bg-[#2C322E] border border-white/10 flex items-center justify-center text-[#5DBE8A] shrink-0 shadow-xs">
             <Cpu className="w-4 h-4" aria-hidden="true" />
           </div>
-          <div>
-            <div className="text-sm font-display font-semibold tracking-tight text-[#161B18] dark:text-[#E8ECE9] whitespace-nowrap">
+          <div className="min-w-0">
+            <div className="text-sm font-display font-semibold tracking-tight text-[#161B18] dark:text-[#E8ECE9] truncate">
               JARVIS Mark-LVII
             </div>
-            <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] whitespace-nowrap">
+            <div className="text-[11px] font-mono text-[#646D67] dark:text-[#8E9892] truncate">
               IPDA · DexterLab · REA
             </div>
           </div>
         </button>
 
         {/* Multi-Account Workspace Switcher */}
-        <div className="px-3 pt-3 pb-1 relative">
+        <div className="px-3 pt-2.5 pb-2 relative">
           <button
             type="button"
             data-testid="workspace-switcher-btn"
@@ -212,13 +216,13 @@ export function Sidebar({
           )}
         </div>
 
-        {/* Organized Module Navigation */}
-        <nav aria-label="Primary modules" className="p-3 space-y-4">
+        {/* Organized Module Navigation (Desktop, Tablet & Android TV; mobile phones use MobileBottomDock) */}
+        <nav aria-label="Primary modules" className={`${isMobileLayout ? 'hidden' : 'hidden md:block'} p-3 space-y-4`}>
           <div>
             <div className="hidden lg:block px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
               Trading &amp; Quant Engine
             </div>
-            <div className="flex lg:flex-col gap-1 overflow-x-auto">
+            <div className="flex flex-wrap lg:flex-nowrap lg:flex-col gap-1">
               {TRADING_NAV.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.id;
@@ -259,7 +263,7 @@ export function Sidebar({
             <div className="hidden lg:block px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-wider text-[#646D67] dark:text-[#8E9892]">
               Core &amp; Forensics
             </div>
-            <div className="flex lg:flex-col gap-1 overflow-x-auto">
+            <div className="flex flex-wrap lg:flex-nowrap lg:flex-col gap-1">
               {CORE_NAV.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.id;

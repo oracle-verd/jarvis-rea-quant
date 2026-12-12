@@ -6,11 +6,14 @@ import { CoreCommandView } from './components/CoreCommandView';
 import { HomeLandingView } from './components/HomeLandingView';
 import { IctDexterView, type IctDeskTelemetrySummary } from './components/IctDexterView';
 import { LearningJournalView } from './components/LearningJournalView';
+import { MobileBottomDock } from './components/MobileBottomDock';
 import { ReLabView } from './components/ReLabView';
 import { ScannerDeskView } from './components/ScannerDeskView';
 import { Sidebar } from './components/Sidebar';
 import { TopBar } from './components/TopBar';
 import { VoiceConsole } from './components/VoiceConsole';
+import { WeltradeSyntxView } from './components/WeltradeSyntxView';
+import { useDeviceCompat } from './hooks/useDeviceCompat';
 import {
   AppBootstrapPayload,
   ArtifactSummary,
@@ -47,7 +50,13 @@ import {
 } from './lib/appVisionBridge';
 import { executeUiTarsAction, type UiTarsActionRequest } from './lib/uiTarsExecutor';
 import { BacktestResult } from './lib/backtestEngine';
+import { useHudLiveStream } from './hooks/useHudLiveStream';
 import {
+  consumeCloudVaultRedirectResult,
+  FIRESTORE_QUOTA_NOTICE,
+  FIRESTORE_UPGRADE_CONSOLE_URL,
+  isFirestoreNetworkPaused,
+  isFirestoreQuotaPaused,
   loadSnapshotFromFirestoreVault,
   saveSnapshotToFirestoreVault,
   signInCloudVaultGoogle,
@@ -59,6 +68,7 @@ import { loadLocalVaultSnapshot, saveLocalVaultSnapshot } from './lib/idbVault';
 import { RuleWeightRecord, TradeRecord } from './lib/learningJournal';
 import { MARK57_ACCENTS, Mark57AccentId } from './lib/mark57Protocol';
 import {
+  computeCloudVaultFingerprints,
   computeVaultFingerprint,
   type JarvisVaultSnapshot,
   snapshotHasMeaningfulActivity,
@@ -152,6 +162,8 @@ export default function App() {
   vaultUserRef.current = vaultUser;
   const lastMirroredHashRef = useRef<string | null>(null);
   const lastCloudHashRef = useRef<string | null>(null);
+  const lastCloudAttemptAtMsRef = useRef<number>(0);
+  const vaultSyncInFlightRef = useRef<boolean>(false);
   const lastSentUiFpRef = useRef<string>('');
 
   const activeAccent = MARK57_ACCENTS.find((a) => a.id === accentId) ?? MARK57_ACCENTS[0];
@@ -391,8 +403,9 @@ export default function App() {
 
   useEffect(() => {
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       setNyClock(getNyKillzoneStatus());
-    }, 1000);
+    }, 30_000);
     return () => window.clearInterval(timer);
   }, []);
 
@@ -410,8 +423,9 @@ export default function App() {
 
   useEffect(() => {
     const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
       void refreshTelemetry();
-    }, 4000);
+    }, 10_000);
     return () => window.clearInterval(id);
   }, [refreshTelemetry]);
 
@@ -470,103 +484,124 @@ export default function App() {
   ]);
 
   const refreshWorkspaceState = useCallback(async () => {
-    const [wsResp, btResp, journalResp] = await Promise.all([
-      fetch('/api/workspaces'),
-      fetch('/api/backtest/state'),
-      fetch('/api/journal'),
-    ]);
-    if (wsResp.ok) {
-      const wsData = await wsResp.json();
-      if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
-      if (wsData.workspaces) setWorkspaces(wsData.workspaces);
-      if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
-      if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
-    }
-    if (btResp.ok) {
-      const btData = await btResp.json();
-      if (btData.latestBacktest !== undefined) {
-        setLatestBacktest(btData.latestBacktest);
+    try {
+      const [wsResp, btResp, journalResp] = await Promise.all([
+        fetch('/api/workspaces').catch(() => null),
+        fetch('/api/backtest/state').catch(() => null),
+        fetch('/api/journal').catch(() => null),
+      ]);
+      if (wsResp?.ok) {
+        const wsData = await wsResp.json();
+        if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
+        if (wsData.workspaces) setWorkspaces(wsData.workspaces);
+        if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
+        if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
       }
-      if (btData.ruleWeights) {
-        setRuleWeights(btData.ruleWeights);
+      if (btResp?.ok) {
+        const btData = await btResp.json();
+        if (btData.latestBacktest !== undefined) {
+          setLatestBacktest(btData.latestBacktest);
+        }
+        if (btData.ruleWeights) {
+          setRuleWeights(btData.ruleWeights);
+        }
       }
-    }
-    if (journalResp.ok) {
-      const jData = (await journalResp.json()) as JournalPayload;
-      setTrades(jData.trades);
-      setRuleWeights(jData.ruleWeights);
-      setJournalStats(jData.stats);
+      if (journalResp?.ok) {
+        const jData = (await journalResp.json()) as JournalPayload;
+        setTrades(jData.trades);
+        setRuleWeights(jData.ruleWeights);
+        setJournalStats(jData.stats);
+      }
+    } catch {
+      // Ignore transient network interruption during container wake/restart
     }
   }, []);
 
   const loadAll = useCallback(async () => {
-    const [stateResp, wsResp, btResp, logsResp, journalResp] = await Promise.all([
-      fetch('/api/state'),
-      fetch('/api/workspaces'),
-      fetch('/api/backtest/state'),
-      fetch('/api/rea/logs'),
-      fetch('/api/journal'),
-    ]);
-    if (stateResp.ok) {
-      const boot = (await stateResp.json()) as AppBootstrapPayload & {
-        autonomousHub?: { continuousLoopEnabled?: boolean; cycleCount?: number; lastCycleUtc?: string | null };
-      };
-      setWorkspaceState(boot.state);
-      setArtifacts(boot.artifacts);
-      setJournalStats(boot.journalStats);
-      if (boot.rebuiltApps) setRebuiltApps(boot.rebuiltApps);
-      if (boot.telemetry) setTelemetry(boot.telemetry);
-      if (boot.activeWorkspace) setActiveWorkspace(boot.activeWorkspace);
-      if (boot.workspaces) setWorkspaces(boot.workspaces);
-      if (boot.capitalMetrics) setCapitalMetrics(boot.capitalMetrics);
-      if (boot.autonomousHub) {
-        setVaultStatus((prev) => ({
-          ...prev,
-          autonomousCycles: boot.autonomousHub?.cycleCount ?? prev.autonomousCycles,
-          lastAutonomousCycleUtc: boot.autonomousHub?.lastCycleUtc ?? prev.lastAutonomousCycleUtc,
-        }));
+    try {
+      const [stateResp, wsResp, btResp, logsResp, journalResp] = await Promise.all([
+        fetch('/api/state').catch(() => null),
+        fetch('/api/workspaces').catch(() => null),
+        fetch('/api/backtest/state').catch(() => null),
+        fetch('/api/rea/logs').catch(() => null),
+        fetch('/api/journal').catch(() => null),
+      ]);
+      if (stateResp?.ok) {
+        const boot = (await stateResp.json()) as AppBootstrapPayload & {
+          autonomousHub?: { continuousLoopEnabled?: boolean; cycleCount?: number; lastCycleUtc?: string | null };
+        };
+        setWorkspaceState(boot.state);
+        setArtifacts(boot.artifacts);
+        setJournalStats(boot.journalStats);
+        if (boot.rebuiltApps) setRebuiltApps(boot.rebuiltApps);
+        if (boot.telemetry) setTelemetry(boot.telemetry);
+        if (boot.activeWorkspace) setActiveWorkspace(boot.activeWorkspace);
+        if (boot.workspaces) setWorkspaces(boot.workspaces);
+        if (boot.capitalMetrics) setCapitalMetrics(boot.capitalMetrics);
+        if (boot.autonomousHub) {
+          setVaultStatus((prev) => ({
+            ...prev,
+            autonomousCycles: boot.autonomousHub?.cycleCount ?? prev.autonomousCycles,
+            lastAutonomousCycleUtc: boot.autonomousHub?.lastCycleUtc ?? prev.lastAutonomousCycleUtc,
+          }));
+        }
       }
-    }
-    if (wsResp.ok) {
-      const wsData = await wsResp.json();
-      if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
-      if (wsData.workspaces) setWorkspaces(wsData.workspaces);
-      if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
-      if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
-    }
-    if (btResp.ok) {
-      const btData = await btResp.json();
-      if (btData.latestBacktest) setLatestBacktest(btData.latestBacktest);
-    }
-    if (logsResp.ok) {
-      const logData = await logsResp.json();
-      setReports(logData.reports ?? []);
-    }
-    if (journalResp.ok) {
-      const jData = (await journalResp.json()) as JournalPayload;
-      setTrades(jData.trades);
-      setRuleWeights(jData.ruleWeights);
-      setJournalStats(jData.stats);
+      if (wsResp?.ok) {
+        const wsData = await wsResp.json();
+        if (wsData.activeWorkspace) setActiveWorkspace(wsData.activeWorkspace);
+        if (wsData.workspaces) setWorkspaces(wsData.workspaces);
+        if (wsData.capitalMetrics) setCapitalMetrics(wsData.capitalMetrics);
+        if (wsData.brokerEnvStatus) setBrokerEnvStatus(wsData.brokerEnvStatus);
+      }
+      if (btResp?.ok) {
+        const btData = await btResp.json();
+        if (btData.latestBacktest) setLatestBacktest(btData.latestBacktest);
+      }
+      if (logsResp?.ok) {
+        const logData = await logsResp.json();
+        setReports(logData.reports ?? []);
+      }
+      if (journalResp?.ok) {
+        const jData = (await journalResp.json()) as JournalPayload;
+        setTrades(jData.trades);
+        setRuleWeights(jData.ruleWeights);
+        setJournalStats(jData.stats);
+      }
+    } catch {
+      // Ignore transient network interruption during container wake/restart
     }
   }, []);
 
   const syncVaultNow = useCallback(
-    async (opts?: { userOverride?: User | null; forceCloud?: boolean }) => {
+    async (opts?: { userOverride?: User | null; forceCloud?: boolean; bypassThrottle?: boolean }) => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (vaultSyncInFlightRef.current && !opts?.forceCloud) return;
       const targetUser = opts?.userOverride !== undefined ? opts.userOverride : vaultUserRef.current;
 
-      setVaultStatus((prev) => ({ ...prev, syncing: true, error: null }));
+      vaultSyncInFlightRef.current = true;
+      setVaultStatus((prev) => ({
+        ...prev,
+        syncing: true,
+        error: opts?.forceCloud ? null : prev.error,
+      }));
       try {
-        const resp = await fetch('/api/vault/snapshot');
-        if (!resp.ok) throw new Error('Failed to fetch vault snapshot from server.');
+        const resp = await fetch('/api/vault/snapshot').catch(() => null);
+        if (!resp || !resp.ok) {
+          setVaultStatus((prev) => ({ ...prev, syncing: false }));
+          return;
+        }
         const data = (await resp.json()) as {
           ok: boolean;
           snapshot?: JarvisVaultSnapshot;
         };
-        if (!data.ok || !data.snapshot) return;
+        if (!data.ok || !data.snapshot) {
+          setVaultStatus((prev) => ({ ...prev, syncing: false }));
+          return;
+        }
 
         const snap = data.snapshot;
         const fp = computeVaultFingerprint(snap);
+        const cloudFp = computeCloudVaultFingerprints(snap).global;
         const openPos = snap.workspaces.reduce(
           (acc, ws) => acc + ws.paperPositions.filter((p) => p.status === 'OPEN').length,
           0,
@@ -578,11 +613,46 @@ export default function App() {
           lastMirroredHashRef.current = fp;
         }
 
-        let cloudOk = Boolean(targetUser && lastCloudHashRef.current === fp);
-        if (targetUser && (opts?.forceCloud || fp !== lastCloudHashRef.current)) {
-          await saveSnapshotToFirestoreVault(targetUser, snap);
-          lastCloudHashRef.current = fp;
-          cloudOk = true;
+        const CLOUD_AUTOSYNC_MIN_INTERVAL_MS = 180_000;
+        const tabVisible =
+          typeof document === 'undefined' || document.visibilityState !== 'hidden';
+        const now = Date.now();
+        const dueForCloudSync =
+          lastCloudAttemptAtMsRef.current === 0 ||
+          now - lastCloudAttemptAtMsRef.current >= CLOUD_AUTOSYNC_MIN_INTERVAL_MS;
+
+        let cloudOk = Boolean(targetUser && lastCloudHashRef.current === cloudFp);
+        let quotaExceeded = isFirestoreQuotaPaused();
+        let quotaErrorMsg: string | null = quotaExceeded ? FIRESTORE_QUOTA_NOTICE : null;
+        let upgradeUrl: string | null = quotaExceeded ? FIRESTORE_UPGRADE_CONSOLE_URL : null;
+
+        if (
+          targetUser &&
+          (opts?.forceCloud ||
+            (!quotaExceeded &&
+              !isFirestoreNetworkPaused() &&
+              tabVisible &&
+              cloudFp !== lastCloudHashRef.current &&
+              (dueForCloudSync || opts?.bypassThrottle)))
+        ) {
+          lastCloudAttemptAtMsRef.current = now;
+          const saveRes = await saveSnapshotToFirestoreVault(targetUser, snap, {
+            forceRetry: Boolean(opts?.forceCloud),
+          });
+          if (!saveRes.offline && saveRes.synced) {
+            lastCloudHashRef.current = cloudFp;
+            cloudOk = true;
+            quotaExceeded = false;
+            quotaErrorMsg = null;
+            upgradeUrl = null;
+          } else {
+            cloudOk = false;
+            if (saveRes.quotaExceeded) {
+              quotaExceeded = true;
+              quotaErrorMsg = saveRes.quotaMessage ?? FIRESTORE_QUOTA_NOTICE;
+              upgradeUrl = saveRes.upgradeUrl ?? FIRESTORE_UPGRADE_CONSOLE_URL;
+            }
+          }
         }
 
         setVaultStatus((prev) => ({
@@ -593,13 +663,15 @@ export default function App() {
           syncing: false,
           localSaved: true,
           cloudSaved: cloudOk,
+          quotaExceeded,
+          upgradeUrl,
           lastSyncedUtc: new Date().toISOString(),
           lastHash: fp,
           autonomousCycles: snap.autonomousHub.cycleCount,
           lastAutonomousCycleUtc: snap.autonomousHub.lastCycleUtc,
           openPositionsCount: openPos,
           dossiersCount,
-          error: null,
+          error: quotaErrorMsg,
         }));
       } catch (err) {
         setVaultStatus((prev) => ({
@@ -607,6 +679,8 @@ export default function App() {
           syncing: false,
           error: err instanceof Error ? err.message : 'Vault sync error',
         }));
+      } finally {
+        vaultSyncInFlightRef.current = false;
       }
     },
     [],
@@ -657,8 +731,37 @@ export default function App() {
     };
   }, [loadAll, syncVaultNow]);
 
-  // Subscribe to Firebase Auth & pull/merge Cloud Vault on sign-in
+  const hudStream = useHudLiveStream({
+    onWorkspacePulse: useCallback(
+      (pulse) => {
+        if (pulse.activeWorkspace) {
+          setActiveWorkspace(pulse.activeWorkspace);
+        } else if (Array.isArray(pulse.openPositions)) {
+          setActiveWorkspace((prev) => {
+            if (!prev || (pulse.workspaceId && prev.id !== pulse.workspaceId)) {
+              return prev;
+            }
+            const byId = new Map(pulse.openPositions!.map((p) => [p.id, p]));
+            return {
+              ...prev,
+              paperPositions: prev.paperPositions.map((p) => byId.get(p.id) ?? p),
+            };
+          });
+        }
+        if (pulse.capitalMetrics) {
+          setCapitalMetrics(pulse.capitalMetrics);
+        }
+        if (pulse.shouldRefreshJournal) {
+          void refreshWorkspaceState();
+        }
+      },
+      [refreshWorkspaceState],
+    ),
+  });
+
+  // Subscribe to Firebase Auth, consume redirect login (PWA / Smart TV), & pull/merge Cloud Vault
   useEffect(() => {
+    void consumeCloudVaultRedirectResult();
     const unsub = subscribeVaultAuth((user) => {
       setVaultUser(user);
       setVaultStatus((prev) => ({
@@ -682,7 +785,12 @@ export default function App() {
             });
             await loadAll();
           }
-          await syncVaultNow({ userOverride: user, forceCloud: !cloudSnap });
+          const cloudUnavailable = isFirestoreQuotaPaused() || isFirestoreNetworkPaused();
+          await syncVaultNow({
+            userOverride: user,
+            forceCloud: false,
+            bypassThrottle: !cloudSnap && !cloudUnavailable,
+          });
         } catch (err) {
           setVaultStatus((prev) => ({
             ...prev,
@@ -695,11 +803,11 @@ export default function App() {
     return () => unsub();
   }, [loadAll, syncVaultNow]);
 
-  // Periodic background auto-mirror (no-op when fingerprint unchanged)
+  // Periodic background auto-mirror (local IDB fast, cloud sync quota-throttled to >= 3m)
   useEffect(() => {
     const id = window.setInterval(() => {
       void syncVaultNow();
-    }, 15_000);
+    }, 45_000);
     return () => window.clearInterval(id);
   }, [syncVaultNow]);
 
@@ -707,7 +815,7 @@ export default function App() {
     try {
       const user = await signInCloudVaultGoogle();
       if (user) {
-        await syncVaultNow({ userOverride: user });
+        await syncVaultNow({ userOverride: user, forceCloud: true });
       }
     } catch (err) {
       setVaultStatus((prev) => ({
@@ -917,9 +1025,13 @@ export default function App() {
 
   const effectiveMaxRiskPct = activeWorkspace?.maxRiskPct ?? workspaceState.maxRiskPct;
   const currentAppContextSummary = formatAppContextForPrompt(buildCurrentAppContext());
+  const deviceCompat = useDeviceCompat({
+    keepAwake: voice.voiceStatus === 'live',
+  });
+  const isMobileLayout = deviceCompat.profile.effectiveLayout === 'mobile';
 
   return (
-    <div className="min-h-screen bg-[#F7F8F7] dark:bg-[#0E1310] text-[#161B18] dark:text-[#E8ECE9] flex flex-col lg:flex-row transition-colors duration-200">
+    <div className="min-h-[100dvh] w-full overflow-x-clip bg-[#F7F8F7] dark:bg-[#0E1310] text-[#161B18] dark:text-[#E8ECE9] flex flex-col lg:flex-row transition-colors duration-200">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
@@ -933,6 +1045,7 @@ export default function App() {
         expectancyR={journalStats.expectancyR}
         activeTasksCount={telemetry?.activeTasksCount ?? 0}
         activeRoutinesCount={telemetry?.activeRoutinesCount ?? 0}
+        isMobileLayout={isMobileLayout}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -962,9 +1075,17 @@ export default function App() {
             void loadAll();
             void syncVaultNow();
           }}
+          deviceProfile={deviceCompat.profile}
+          displayMode={deviceCompat.displayMode}
+          onCycleDeviceMode={deviceCompat.cycleDisplayMode}
+          sseConnected={hudStream.sseConnected}
         />
 
-        <main className="flex-1 p-4 sm:p-5 md:p-6 max-w-[1440px] w-full mx-auto">
+        <main
+          className={`flex-1 px-3 py-4 sm:p-5 md:p-6 max-w-[1440px] w-full mx-auto ${
+            isMobileLayout ? 'pb-24' : 'pb-24 md:pb-6'
+          }`}
+        >
           {activeSection === 'home' && (
             <HomeLandingView
               activeMode={workspaceState.activeMode}
@@ -1022,6 +1143,9 @@ export default function App() {
               activeWorkspace={activeWorkspace}
               capitalMetrics={capitalMetrics}
               brokerEnvStatus={brokerEnvStatus}
+              sseConnected={hudStream.sseConnected}
+              liveTicksBySymbol={hudStream.liveTicksBySymbol}
+              latestSweepAlert={hudStream.latestSweepAlert}
               onRefreshWorkspaceState={refreshWorkspaceState}
               onOpenAssetInIctDesk={handleOpenAssetInIctDesk}
               onToggleReadinessStep={handleToggleReadinessStep}
@@ -1034,6 +1158,8 @@ export default function App() {
             <IctDexterView
               nyTime={nyClock.nyTime}
               themeMode={themeMode}
+              activeWorkspace={activeWorkspace}
+              onRefreshWorkspaceState={refreshWorkspaceState}
               voiceStatus={voice.voiceStatus}
               voiceLinkMode={voice.voiceLinkMode}
               muted={voice.muted}
@@ -1055,6 +1181,14 @@ export default function App() {
                 setRuleWeights(rw);
                 setJournalStats(s);
               }}
+            />
+          )}
+
+          {activeSection === 'weltrade' && (
+            <WeltradeSyntxView
+              activeWorkspace={activeWorkspace}
+              onRefreshWorkspaceState={refreshWorkspaceState}
+              onOpenAssetInIctDesk={handleOpenAssetInIctDesk}
             />
           )}
 
@@ -1149,14 +1283,25 @@ export default function App() {
               }}
               vaultStatus={vaultStatus}
               onSignInCloudVault={handleSignInCloudVault}
+              onSignInRedirect={() => signInCloudVaultGoogle('redirect').then(() => undefined)}
               onSignOutCloudVault={handleSignOutCloudVault}
               onSyncVaultNow={() => syncVaultNow({ forceCloud: true })}
               onExportVaultJson={handleExportVaultJson}
               onImportVaultJson={handleImportVaultJson}
+              onHandoffClaimed={() => {
+                void loadAll();
+                void syncVaultNow();
+              }}
             />
           )}
         </main>
       </div>
+
+      <MobileBottomDock
+        activeSection={activeSection}
+        onSelectSection={setActiveSection}
+        forceShow={isMobileLayout}
+      />
     </div>
   );
 }

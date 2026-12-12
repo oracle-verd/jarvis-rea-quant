@@ -27,6 +27,16 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function hasValidParentProfile(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId))
+        && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
+    function hasValidParentProfileAfter(userId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId))
+        && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+    }
+
     function isValidUserVaultProfile(data, userId) {
       return data.keys().hasAll([
         'ownerId',
@@ -97,7 +107,7 @@ service cloud.firestore {
       && data.shardType in ['WORKSPACES', 'DOSSIERS', 'HUB_AND_MEMORY']
       && data.payloadVersion is int
       && data.payloadVersion >= 1
-      && data.payloadVersion <= 100000000
+      && data.payloadVersion <= 999999999999
       && data.snapshotIso is string
       && data.snapshotIso.size() >= 10
       && data.snapshotIso.size() <= 40
@@ -111,8 +121,123 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidVaultTradeRecord(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'workspaceId',
+        'symbol',
+        'createdAtUtc',
+        'rMultiple',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'workspaceId',
+        'symbol',
+        'createdAtUtc',
+        'rMultiple',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && isValidId(data.workspaceId)
+      && data.workspaceId.size() <= 64
+      && data.symbol is string
+      && data.symbol.size() >= 1
+      && data.symbol.size() <= 64
+      && data.createdAtUtc is string
+      && data.createdAtUtc.size() >= 10
+      && data.createdAtUtc.size() <= 40
+      && data.rMultiple is number
+      && data.rMultiple >= -1000
+      && data.rMultiple <= 1000
+      && data.payloadMap is map
+      && data.payloadMap.keys().size() <= 32
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultPaperPositionRecord(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'workspaceId',
+        'symbol',
+        'status',
+        'openedAtUtc',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'workspaceId',
+        'symbol',
+        'status',
+        'openedAtUtc',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && isValidId(data.workspaceId)
+      && data.workspaceId.size() <= 64
+      && data.symbol is string
+      && data.symbol.size() >= 1
+      && data.symbol.size() <= 64
+      && data.status in ['OPEN', 'CLOSED']
+      && data.openedAtUtc is string
+      && data.openedAtUtc.size() >= 10
+      && data.openedAtUtc.size() <= 40
+      && data.payloadMap is map
+      && data.payloadMap.keys().size() <= 32
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultDossierRecord(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'symbol',
+        'updatedAtUtc',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'symbol',
+        'updatedAtUtc',
+        'payloadMap',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.ownerId is string
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && isValidId(data.ownerId)
+      && data.symbol is string
+      && data.symbol.size() >= 1
+      && data.symbol.size() <= 64
+      && data.updatedAtUtc is string
+      && data.updatedAtUtc.size() >= 10
+      && data.updatedAtUtc.size() <= 40
+      && data.payloadMap is map
+      && data.payloadMap.keys().size() <= 24
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
-      allow get: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow get: if isValidId(userId) && isOwner(userId) && (resource == null || existing().ownerId == request.auth.uid);
       allow list: if false;
 
       allow create: if isValidId(userId)
@@ -140,9 +265,8 @@ service cloud.firestore {
         allow get: if isValidId(userId)
           && isValidId(shardId)
           && isOwner(userId)
-          && existing().ownerId == request.auth.uid
-          && exists(/databases/$(database)/documents/users/$(userId))
-          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && hasValidParentProfile(userId);
 
         allow list: if false;
 
@@ -152,8 +276,7 @@ service cloud.firestore {
           && isValidVaultShard(incoming(), userId)
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time
-          && existsAfter(/databases/$(database)/documents/users/$(userId))
-          && getAfter(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid;
+          && hasValidParentProfileAfter(userId);
 
         allow update: if isValidId(userId)
           && shardId in ['workspaces', 'dossiers', 'hub']
@@ -164,8 +287,7 @@ service cloud.firestore {
           && incoming().shardType == existing().shardType
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && exists(/databases/$(database)/documents/users/$(userId))
-          && get(/databases/$(database)/documents/users/$(userId)).data.ownerId == request.auth.uid
+          && hasValidParentProfile(userId)
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'payloadVersion',
             'snapshotIso',
@@ -176,6 +298,129 @@ service cloud.firestore {
 
         allow delete: if isValidId(userId)
           && isValidId(shardId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /trades/{tradeId} {
+        allow get: if isValidId(userId)
+          && isValidId(tradeId)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && hasValidParentProfile(userId);
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(tradeId)
+          && isOwner(userId)
+          && isValidVaultTradeRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentProfileAfter(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(tradeId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidVaultTradeRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasValidParentProfile(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'rMultiple',
+            'payloadMap',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(tradeId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /paperPositions/{positionId} {
+        allow get: if isValidId(userId)
+          && isValidId(positionId)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && hasValidParentProfile(userId);
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(positionId)
+          && isOwner(userId)
+          && isValidVaultPaperPositionRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentProfileAfter(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(positionId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidVaultPaperPositionRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasValidParentProfile(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'payloadMap',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(positionId)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /dossiers/{symbolKey} {
+        allow get: if isValidId(userId)
+          && isValidId(symbolKey)
+          && isOwner(userId)
+          && (resource == null || existing().ownerId == request.auth.uid)
+          && hasValidParentProfile(userId);
+
+        allow list: if isValidId(userId)
+          && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isValidId(userId)
+          && isValidId(symbolKey)
+          && isOwner(userId)
+          && isValidVaultDossierRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && hasValidParentProfileAfter(userId);
+
+        allow update: if isValidId(userId)
+          && isValidId(symbolKey)
+          && isOwner(userId)
+          && existing().ownerId == request.auth.uid
+          && isValidVaultDossierRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().symbol == existing().symbol
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && hasValidParentProfile(userId)
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'updatedAtUtc',
+            'payloadMap',
+            'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId)
+          && isValidId(symbolKey)
           && isOwner(userId)
           && existing().ownerId == request.auth.uid;
       }

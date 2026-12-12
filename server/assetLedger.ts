@@ -1,12 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  analyzeIct2022Setup,
+  getCorrelatedSmtSymbol,
   getNyKillzoneStatus,
   isDerivSyntheticSymbol,
   isWeltradeSymbol,
   normalizeTradingViewSymbol,
   type Candle,
 } from '../src/lib/ictDexter.ts';
+import {
+  SCANNER_WATCHLIST,
+  type ScannerAssetSnapshot,
+  type WatchlistAssetSpec,
+} from '../src/lib/backtestEngine.ts';
 import {
   type AssetAnalysisRecord,
   type AssetDossier,
@@ -17,11 +24,11 @@ import {
   type IpdaTimeEngineState,
   parseMasterAnalysisLevels,
 } from '../src/lib/ipdaEngine.ts';
-import { type FailureTag } from '../src/lib/learningJournal.ts';
+import { type FailureTag, computeJournalStats } from '../src/lib/learningJournal.ts';
+import { buildSmartMoneyRadarAsset, type SmartMoneyRadarAsset } from '../src/lib/smartMoneyRadar.ts';
 import { runIpdaOutcomeAuditWithGemini } from './geminiService.ts';
 import { fetchLiveMtfPairSnapshot, fetchLiveOhlcvCandles } from './marketDataService.ts';
 import { addTradeRecord, appendCommand, getDataRoot, readJournal, type JournalStore } from './store.ts';
-import { computeJournalStats } from '../src/lib/learningJournal.ts';
 
 interface AssetLedgerFile {
   dossiers: Record<string, AssetDossier>;
@@ -529,6 +536,239 @@ export async function verifyAssetWithLiveMarket(
   };
 }
 
+const DEFAULT_RADAR_CUSTOM_SYMBOLS: Array<{ symbol: string; label: string }> = [
+  { symbol: 'WELTRADE:PlusX-1', label: 'Weltrade PlusX-1' },
+];
+
+export function trackCustomAssetSymbol(rawSymbol: string): AssetDossier {
+  const symbol = normalizeTradingViewSymbol(rawSymbol);
+  const ledger = readLedgerFile();
+  const dossier = getOrInitDossier(ledger, symbol);
+  dossier.updatedAtUtc = new Date().toISOString();
+  writeLedgerFile(ledger);
+  return dossier;
+}
+
+function getAllTrackedAssetSpecs(): Array<{
+  symbol: string;
+  label: string;
+  assetClass: SmartMoneyRadarAsset['assetClass'];
+  correlatedSymbol: string;
+  isCustomTracked: boolean;
+}> {
+  const dossiers = listAssetDossiers();
+  const specs = SCANNER_WATCHLIST.map((w) => ({
+    symbol: normalizeTradingViewSymbol(w.symbol),
+    label: w.label,
+    assetClass: w.assetClass as SmartMoneyRadarAsset['assetClass'],
+    correlatedSymbol: normalizeTradingViewSymbol(w.correlatedSymbol),
+    isCustomTracked: false,
+  }));
+  const seen = new Set(specs.map((s) => s.symbol));
+
+  for (const extra of DEFAULT_RADAR_CUSTOM_SYMBOLS) {
+    const sym = normalizeTradingViewSymbol(extra.symbol);
+    if (!seen.has(sym)) {
+      seen.add(sym);
+      specs.push({
+        symbol: sym,
+        label: extra.label,
+        assetClass: 'CUSTOM',
+        correlatedSymbol: getCorrelatedSmtSymbol(sym),
+        isCustomTracked: true,
+      });
+    }
+  }
+
+  for (const d of dossiers) {
+    const sym = normalizeTradingViewSymbol(d.symbol);
+    if (!seen.has(sym)) {
+      seen.add(sym);
+      specs.push({
+        symbol: sym,
+        label: sym.split(':')[1] ?? sym,
+        assetClass: 'CUSTOM',
+        correlatedSymbol: getCorrelatedSmtSymbol(sym),
+        isCustomTracked: true,
+      });
+    }
+  }
+
+  return specs;
+}
+
+export function getAllTrackedWatchlistSpecs(): WatchlistAssetSpec[] {
+  return getAllTrackedAssetSpecs().map((spec) => {
+    const mappedClass: WatchlistAssetSpec['assetClass'] =
+      spec.assetClass === 'CUSTOM'
+        ? isDerivSyntheticSymbol(spec.symbol)
+          ? 'DERIV_SYNTHETIC'
+          : isWeltradeSymbol(spec.symbol)
+            ? 'WELTRADE_SYNTHETIC'
+            : 'CUSTOM'
+        : (spec.assetClass as WatchlistAssetSpec['assetClass']);
+
+    return {
+      symbol: spec.symbol,
+      label: spec.label,
+      correlatedSymbol: spec.correlatedSymbol,
+      assetClass: mappedClass,
+      isCustomTracked: spec.isCustomTracked,
+    };
+  });
+}
+
+export function getSmartMoneyAssetRadar(
+  scannerAssets: ScannerAssetSnapshot[] = [],
+  liveSnapshotsMap?: Map<string, Awaited<ReturnType<typeof fetchLiveMtfPairSnapshot>> | null>,
+): SmartMoneyRadarAsset[] {
+  const ledger = readLedgerFile();
+  const scannerBySymbol = new Map<string, ScannerAssetSnapshot>();
+  for (const s of scannerAssets) {
+    scannerBySymbol.set(normalizeTradingViewSymbol(s.symbol), s);
+  }
+
+  const specs = getAllTrackedAssetSpecs();
+  return specs
+    .map((spec) => {
+      const dossier = ledger.dossiers[spec.symbol] ?? null;
+      const snap = scannerBySymbol.get(spec.symbol) ?? null;
+      const pair = liveSnapshotsMap?.get(spec.symbol) ?? null;
+      const candles = pair?.primary?.ok ? pair.primary.candles : [];
+      const latest5mAnalysis =
+        candles.length >= 12
+          ? analyzeIct2022Setup({
+              symbol: spec.symbol,
+              timeframe: '5M',
+              sessionKillzone: pair?.killzone || getNyKillzoneStatus().killzone,
+              candles: candles.slice(-45),
+              htfBias:
+                pair?.primary?.latestSweep?.expectedDirection === 'BEARISH'
+                  ? 'BEARISH'
+                  : pair?.primary?.latestSweep?.expectedDirection === 'BULLISH'
+                    ? 'BULLISH'
+                    : pair?.primary?.metrics?.zoneLabel === 'PREMIUM'
+                      ? 'BEARISH'
+                      : 'BULLISH',
+            })
+          : null;
+
+      const changePct =
+        candles.length >= 2 && candles[candles.length - 2].close > 0
+          ? ((candles[candles.length - 1].close - candles[candles.length - 2].close) /
+              candles[candles.length - 2].close) *
+            100
+          : null;
+
+      return buildSmartMoneyRadarAsset({
+        symbol: spec.symbol,
+        label: spec.label,
+        assetClass: spec.assetClass,
+        correlatedSymbol: spec.correlatedSymbol,
+        isCustomTracked: spec.isCustomTracked,
+        precision: pair?.primary?.precision ?? snap?.precision,
+        scannerSnapshot: snap,
+        dossier,
+        ipdaLookback: pair?.ipdaLookback ?? null,
+        latest5mAnalysis,
+        liveLastPrice:
+          pair?.primary?.liveQuote?.mid ??
+          pair?.primary?.metrics?.lastClose ??
+          null,
+        liveChangePct: changePct,
+        liveSource: pair?.primary?.source,
+        liveMetrics: pair?.primary?.metrics
+          ? {
+              rangeHigh: pair.primary.metrics.rangeHigh,
+              rangeLow: pair.primary.metrics.rangeLow,
+              equilibrium50: pair.primary.metrics.equilibrium50,
+              latestPo3Phase: pair.primary.ictDossier?.po3Phase,
+              activeFvgZone:
+                pair.primary.ictDossier?.bearishFvgs?.slice(-1)[0]
+                  ? `Bearish FVG CE ${pair.primary.ictDossier.bearishFvgs.slice(-1)[0].consequentEncroachment}`
+                  : pair.primary.ictDossier?.bullishFvgs?.slice(-1)[0]
+                    ? `Bullish FVG CE ${pair.primary.ictDossier.bullishFvgs.slice(-1)[0].consequentEncroachment}`
+                    : undefined,
+            }
+          : null,
+        liveSweep: pair?.primary?.latestSweep
+          ? {
+              kind: pair.primary.latestSweep.kind,
+              sweptLevel: pair.primary.latestSweep.sweptLevel,
+              timestamp: pair.primary.ictDossier?.sweep?.timestamp ?? new Date().toISOString(),
+            }
+          : null,
+      });
+    })
+    .sort((a, b) => {
+      if (a.activeCount !== b.activeCount) return b.activeCount - a.activeCount;
+      if (a.whatSmIsDoing.setupScore !== b.whatSmIsDoing.setupScore) {
+        return b.whatSmIsDoing.setupScore - a.whatSmIsDoing.setupScore;
+      }
+      return b.analysesCount - a.analysesCount;
+    });
+}
+
+export async function syncSmartMoneyWatchlistRadar(
+  options?: { symbol?: string; addSymbol?: string; scannerAssets?: ScannerAssetSnapshot[] },
+): Promise<SmartMoneyRadarAsset[]> {
+  if (options?.addSymbol?.trim()) {
+    trackCustomAssetSymbol(options.addSymbol.trim());
+  }
+
+  const targetList = options?.symbol?.trim()
+    ? [normalizeTradingViewSymbol(options.symbol.trim())]
+    : getAllTrackedAssetSpecs().map((s) => s.symbol);
+
+  const ledger = readLedgerFile();
+  const liveMap = new Map<string, Awaited<ReturnType<typeof fetchLiveMtfPairSnapshot>> | null>();
+
+  await Promise.all(
+    targetList.map(async (sym) => {
+      try {
+        const pair = await fetchLiveMtfPairSnapshot(sym, '5M');
+        liveMap.set(sym, pair);
+
+        const dossier = getOrInitDossier(ledger, sym);
+        const lastPrice =
+          pair.primary?.liveQuote?.mid ??
+          pair.primary?.metrics?.lastClose ??
+          dossier.lastKnownPrice;
+        if (lastPrice !== null && Number.isFinite(lastPrice)) {
+          dossier.lastKnownPrice = lastPrice;
+        }
+        dossier.lastTimeframeChecked = '5M';
+        dossier.updatedAtUtc = new Date().toISOString();
+
+        if (
+          dossier.analyses.length === 0 &&
+          pair.primary?.ok &&
+          pair.primary.metrics
+        ) {
+          const sweepText = pair.primary.latestSweep
+            ? `Swept ${pair.primary.latestSweep.kind} @ ${pair.primary.latestSweep.sweptLevel}`
+            : `Monitoring ${pair.primary.metrics.zoneLabel} (${pair.primary.metrics.lastClose})`;
+          dossier.dominantSmartMoneyThesis = `${sweepText} · EQ50 ${pair.primary.metrics.equilibrium50}`;
+        }
+      } catch {
+        liveMap.set(sym, null);
+      }
+    }),
+  );
+
+  writeLedgerFile(ledger);
+
+  // Also verify any active open theses quietly without incurring Gemini API calls
+  for (const sym of targetList.slice(0, 6)) {
+    const existing = ledger.dossiers[sym];
+    if (existing?.analyses.some((a) => a.outcomeStatus === 'ACTIVE_MONITORING')) {
+      await verifyAssetWithLiveMarket(sym, { auditLatestWithGemini: false }).catch(() => null);
+    }
+  }
+
+  return getSmartMoneyAssetRadar(options?.scannerAssets ?? [], liveMap);
+}
+
 export async function verifyAllActiveAssetsTick(): Promise<void> {
   if (trackerBusy) return;
   trackerBusy = true;
@@ -549,6 +789,7 @@ export async function verifyAllActiveAssetsTick(): Promise<void> {
     for (const sym of activeSymbols) {
       await verifyAssetWithLiveMarket(sym, { auditLatestWithGemini: true });
     }
+    await syncSmartMoneyWatchlistRadar();
   } catch {
     // Non-fatal background ticker error
   } finally {

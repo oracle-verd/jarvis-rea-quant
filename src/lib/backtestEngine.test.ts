@@ -118,10 +118,52 @@ test('runSelfTrainingEpoch evaluates Train/OOS split and gates rule weight updat
   });
 
   assert.equal(epoch.totalBarsProcessed, 160);
-  assert.equal(epoch.candidatesTested, 12);
+  assert.equal(epoch.candidatesTested, 18);
   assert.ok(epoch.proposedRuleUpdates.length === 2);
   for (const rule of epoch.proposedRuleUpdates) {
     assert.ok(rule.status === 'APPLIED' || rule.status === 'GATED_PENDING_SAMPLES');
+  }
+});
+
+test('runWalkForwardBacktest models spread/slippage friction and partial TP1 scaling accurately', () => {
+  const candles = buildSyntheticWalkForwardSeries(160);
+  const zeroFriction = runWalkForwardBacktest(
+    {
+      symbol: 'CAPITALCOM:US100',
+      timeframe: '15M',
+      accountCapital: 100_000,
+      riskPct: 1.0,
+      minConfluence: 6,
+      moveSlToBeAtTp1: true,
+      killzoneFilter: 'ALL',
+      sdTargetLevel: '-2.0',
+      spreadBps: 0,
+      slippageBps: 0,
+      partialExitAtTp1Pct: 0,
+    },
+    candles,
+  );
+  const withFriction = runWalkForwardBacktest(
+    {
+      symbol: 'CAPITALCOM:US100',
+      timeframe: '15M',
+      accountCapital: 100_000,
+      riskPct: 1.0,
+      minConfluence: 6,
+      moveSlToBeAtTp1: true,
+      killzoneFilter: 'ALL',
+      sdTargetLevel: '-2.0',
+      spreadBps: 4.0,
+      slippageBps: 2.0,
+      partialExitAtTp1Pct: 50,
+    },
+    candles,
+  );
+
+  assert.equal(withFriction.ok, true);
+  if (zeroFriction.metrics.totalTrades > 0 && withFriction.metrics.totalTrades > 0) {
+    assert.ok((withFriction.metrics.totalFrictionR ?? 0) > 0);
+    assert.ok(withFriction.metrics.netReturnPct <= zeroFriction.metrics.netReturnPct);
   }
 });
 

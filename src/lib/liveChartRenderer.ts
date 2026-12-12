@@ -1,4 +1,5 @@
 import { type Candle, type MarketSnapshotMetrics, type TimeframeIctDossier } from './ictDexter.ts';
+import { type Coupled15m5m1mAnalysis, type FourHourPo3Analysis } from './ictPo3MtfEngine.ts';
 import { type IpdaLookbackMatrix, type IpdaTimeEngineState } from './ipdaEngine.ts';
 
 export interface LiveFeedPayload {
@@ -47,6 +48,9 @@ export interface LiveMtfPairResponse {
   smtComparisonSummary: string;
   ipdaTime?: IpdaTimeEngineState;
   ipdaLookback?: IpdaLookbackMatrix | null;
+  coupledFrames?: Partial<Record<'4H' | '15M' | '5M' | '1M', LiveFeedPayload>>;
+  fourHourPo3?: FourHourPo3Analysis | null;
+  coupled15m5m1m?: Coupled15m5m1mAnalysis | null;
 }
 
 function drawCandlePane(

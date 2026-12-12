@@ -5,6 +5,7 @@ import {
   SCANNER_WATCHLIST,
   type ScannerAssetSnapshot,
   scoreScannerAsset,
+  type WatchlistAssetSpec,
 } from '../src/lib/backtestEngine.ts';
 import {
   aggregateCandles,
@@ -26,6 +27,12 @@ import {
   type TimeframeIctDossier,
   TOP_DOWN_SEQUENCE,
 } from '../src/lib/ictDexter.ts';
+import {
+  analyzeCoupled15m5m1m,
+  analyzeFourHourPo3,
+  type Coupled15m5m1mAnalysis,
+  type FourHourPo3Analysis,
+} from '../src/lib/ictPo3MtfEngine.ts';
 import {
   computeIpdaLookbackMatrix,
   getIpdaTimeEngineState,
@@ -83,6 +90,9 @@ export interface LiveMtfPairSnapshot {
   smtComparisonSummary: string;
   ipdaTime: IpdaTimeEngineState;
   ipdaLookback: IpdaLookbackMatrix | null;
+  coupledFrames?: Partial<Record<'4H' | '15M' | '5M' | '1M', LiveFeedResult>>;
+  fourHourPo3?: FourHourPo3Analysis | null;
+  coupled15m5m1m?: Coupled15m5m1mAnalysis | null;
 }
 
 export interface Full8TfTelemetrySnapshot {
@@ -100,6 +110,8 @@ export interface Full8TfTelemetrySnapshot {
   simulationTimeframe: string;
   precision: number;
   liveQuote?: LiveQuoteSnapshot | null;
+  fourHourPo3?: FourHourPo3Analysis | null;
+  coupled15m5m1m?: Coupled15m5m1mAnalysis | null;
 }
 
 const CACHE = new Map<string, { expiresAt: number; value: LiveFeedResult }>();
@@ -608,7 +620,7 @@ async function resolveCanonicalWeltradeSymbol(rawCode: string): Promise<{ code: 
 
 export async function fetchWeltradeLiveWsQuote(rawCode: string): Promise<LiveQuoteSnapshot | null> {
   const { code } = await resolveCanonicalWeltradeSymbol(rawCode);
-  const cacheKey = code.toLowerCase();
+  const cacheKey = code.toUpperCase();
   const cached = WELTRADE_QUOTE_CACHE.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
@@ -707,6 +719,121 @@ export async function fetchWeltradeLiveWsQuote(rawCode: string): Promise<LiveQuo
     ws.on('error', () => finish(null));
     ws.on('close', () => finish(null));
   });
+}
+
+export async function fetchWeltradeBatchLiveQuotes(codes: string[]): Promise<Map<string, LiveQuoteSnapshot>> {
+  const out = new Map<string, LiveQuoteSnapshot>();
+  const cleanCodes = Array.from(new Set(codes.map((c) => extractWeltradeCode(c)).filter(Boolean)));
+  if (cleanCodes.length === 0) return out;
+
+  const missing: string[] = [];
+  for (const code of cleanCodes) {
+    const cached = WELTRADE_QUOTE_CACHE.get(code.toUpperCase());
+    if (cached && cached.expiresAt > Date.now()) {
+      out.set(code, cached.value);
+    } else {
+      missing.push(code);
+    }
+  }
+  if (missing.length === 0) return out;
+
+  return new Promise<Map<string, LiveQuoteSnapshot>>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch {
+        // Ignore close error
+      }
+      resolve(out);
+    };
+
+    const ws = new WebSocket('wss://ws.weltradecharts.com:9443/ws', {
+      headers: {
+        Origin: 'https://weltradecharts.com',
+        'User-Agent': 'Mozilla/5.0',
+      },
+    });
+
+    const timer = setTimeout(finish, 3600);
+
+    ws.on('open', () => {
+      try {
+        ws.send(JSON.stringify({ event: 'tvi', data: missing }));
+      } catch {
+        finish();
+      }
+    });
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          event?: string;
+          data?: {
+            tvi?: Record<string, { pc?: number; b?: number; a?: number }>;
+          };
+        };
+        if (msg.event === 'tvi' && msg.data?.tvi) {
+          for (const [code, entry] of Object.entries(msg.data.tvi)) {
+            const bid = Number(entry?.b);
+            const ask = Number(entry?.a ?? entry?.b);
+            if (Number.isFinite(bid) && bid > 0) {
+              const snap: LiveQuoteSnapshot = {
+                ok: true,
+                source: 'weltrade_ws',
+                tvSymbol: `WELTRADE:${code}`,
+                code,
+                bid,
+                ask: Number.isFinite(ask) && ask > 0 ? ask : bid,
+                mid: Number(((bid + (Number.isFinite(ask) && ask > 0 ? ask : bid)) / 2).toFixed(4)),
+                change24hPct: Number.isFinite(entry?.pc) ? Number(entry.pc) : null,
+                timestampMs: Date.now(),
+              };
+              out.set(code, snap);
+              WELTRADE_QUOTE_CACHE.set(code.toUpperCase(), { expiresAt: Date.now() + 8000, value: snap });
+            }
+          }
+          finish();
+        }
+      } catch {
+        // Ignore malformed batch frame
+      }
+    });
+
+    ws.on('error', finish);
+    ws.on('close', finish);
+  });
+}
+
+export function getWeltradeRateLimitUntilMs(): number {
+  return weltradeRateLimitedUntilMs;
+}
+
+export function readWeltradeDiskBarsSync(rawCode: string, slot: string, maxAgeMs = 12 * 3_600_000): Candle[] | null {
+  const code = extractWeltradeCode(rawCode);
+  const resolution = mapSlotToWeltradeResolution(slot);
+  const diskPath = getWeltradeDiskCachePath(code, resolution);
+  if (!fs.existsSync(diskPath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(diskPath, 'utf8')) as {
+      savedAtMs?: number;
+      candles?: Candle[];
+    };
+    if (
+      parsed &&
+      Array.isArray(parsed.candles) &&
+      parsed.candles.length >= 5 &&
+      (!parsed.savedAtMs || Date.now() - parsed.savedAtMs < maxAgeMs)
+    ) {
+      return parsed.candles;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 function getWeltradeDiskCachePath(code: string, resolution: string): string {
@@ -1029,6 +1156,7 @@ export async function fetchLiveMtfPairSnapshot(
   rawSymbol: string,
   timeframeSlot: string,
   rawCorrelated?: string,
+  opts?: { includeCoupled?: boolean },
 ): Promise<LiveMtfPairSnapshot> {
   const tvSymbol = normalizeTradingViewSymbol(rawSymbol);
   const corrSymbol = normalizeTradingViewSymbol(rawCorrelated ?? getCorrelatedSmtSymbol(tvSymbol));
@@ -1060,6 +1188,71 @@ export async function fetchLiveMtfPairSnapshot(
     smtComparisonSummary = `${tvSymbol} (${primary.metrics.zoneLabel}, ${primary.metrics.positionInRangePct}% of range, ${sweepPrimary}) vs ${corrSymbol} (${correlated.metrics.zoneLabel}, ${correlated.metrics.positionInRangePct}% of range, ${sweepCorr}) — ${sameZone ? 'Symmetrical delivery' : 'Potential intermarket divergence window'}.`;
   }
 
+  let coupledFrames: Partial<Record<'4H' | '15M' | '5M' | '1M', LiveFeedResult>> | undefined;
+  let fourHourPo3: FourHourPo3Analysis | null | undefined;
+  let coupled15m5m1m: Coupled15m5m1mAnalysis | null | undefined;
+
+  if (opts?.includeCoupled) {
+    const tfUpper = timeframeSlot.toUpperCase();
+    const getFrame = (slot: '4H' | '15M' | '5M' | '1M') =>
+      tfUpper === slot ? Promise.resolve(primary) : fetchLiveOhlcvCandles(tvSymbol, slot);
+
+    let f4h: LiveFeedResult;
+    let f15m: LiveFeedResult;
+    let f5m: LiveFeedResult;
+    let f1m: LiveFeedResult;
+    if (isWeltradeSymbol(tvSymbol)) {
+      f4h = await getFrame('4H');
+      f15m = await getFrame('15M');
+      f5m = await getFrame('5M');
+      f1m = await getFrame('1M');
+    } else {
+      [f4h, f15m, f5m, f1m] = await Promise.all([
+        getFrame('4H'),
+        getFrame('15M'),
+        getFrame('5M'),
+        getFrame('1M'),
+      ]);
+    }
+
+    coupledFrames = {
+      '4H': f4h,
+      '15M': f15m,
+      '5M': f5m,
+      '1M': f1m,
+    };
+
+    const prec =
+      f5m.precision ?? f15m.precision ?? f4h.precision ?? primary.precision ?? inferPrecision(tvSymbol);
+    const liveSpot =
+      f1m.candles.slice(-1)[0]?.close ??
+      f5m.candles.slice(-1)[0]?.close ??
+      primary.liveQuote?.mid ??
+      null;
+
+    fourHourPo3 =
+      f4h.ok && f4h.candles.length >= 3
+        ? analyzeFourHourPo3({
+            candles4h: f4h.candles,
+            livePrice: liveSpot,
+            precision: prec,
+            smtDivergenceNote: smtComparisonSummary,
+          })
+        : null;
+
+    coupled15m5m1m = analyzeCoupled15m5m1m({
+      symbol: tvSymbol,
+      candles15m: f15m.ok ? f15m.candles.slice(-48) : [],
+      candles5m: f5m.ok ? f5m.candles.slice(-48) : [],
+      candles1m: f1m.ok ? f1m.candles.slice(-48) : [],
+      candles4h: f4h.ok ? f4h.candles.slice(-24) : [],
+      fourHourPo3,
+      precision: prec,
+      sessionKillzone: ipdaTime.activeMacroWindow ?? ny.killzone,
+      smtDivergenceNote: smtComparisonSummary,
+    });
+  }
+
   return {
     ok: primary.ok,
     nyTime: ny.nyTime,
@@ -1069,6 +1262,9 @@ export async function fetchLiveMtfPairSnapshot(
     smtComparisonSummary,
     ipdaTime,
     ipdaLookback,
+    ...(coupledFrames ? { coupledFrames } : {}),
+    ...(fourHourPo3 !== undefined ? { fourHourPo3 } : {}),
+    ...(coupled15m5m1m !== undefined ? { coupled15m5m1m } : {}),
   };
 }
 
@@ -1177,6 +1373,50 @@ export async function fetchFull8TfTelemetrySnapshot(
     );
   }
 
+  const f4hCandles = feedsByTf['4H']?.ok ? feedsByTf['4H'].candles.slice(-24) : [];
+  const f15mCandles = feedsByTf['15M']?.ok ? feedsByTf['15M'].candles.slice(-48) : [];
+  const f5mCandles = feedsByTf['5M']?.ok ? feedsByTf['5M'].candles.slice(-48) : [];
+  const f1mCandles = feedsByTf['1M']?.ok ? feedsByTf['1M'].candles.slice(-48) : [];
+
+  const fourHourPo3 =
+    f4hCandles.length >= 3
+      ? analyzeFourHourPo3({
+          candles4h: f4hCandles,
+          livePrice: liveQuote?.mid ?? simFeed?.candles.slice(-1)[0]?.close ?? null,
+          precision,
+        })
+      : null;
+
+  const coupled15m5m1m = analyzeCoupled15m5m1m({
+    symbol: tvSymbol,
+    candles15m: f15mCandles,
+    candles5m: f5mCandles,
+    candles1m: f1mCandles,
+    candles4h: f4hCandles,
+    fourHourPo3,
+    htfDailyBias:
+      dossiersByTf['Daily']?.bias === 'BULLISH'
+        ? 'BULLISH'
+        : dossiersByTf['Daily']?.bias === 'BEARISH'
+          ? 'BEARISH'
+          : 'NO_TRADE_WAIT',
+    precision,
+    sessionKillzone: ipdaTime.activeMacroWindow ?? ny.killzone,
+  });
+
+  if (fourHourPo3?.ok) {
+    lines.push(`DEXTERLAB 4H PO3 ENGINE: ${fourHourPo3.summaryLine}`);
+    lines.push(`4H PO3 DIRECTIVE: ${fourHourPo3.actionDirective}`);
+  }
+  if (coupled15m5m1m.ok) {
+    lines.push(`COUPLED 15M -> 5M -> 1M ICT 2022 GATE: ${coupled15m5m1m.honestSummary}`);
+    if (coupled15m5m1m.conflictReasons.length > 0 || coupled15m5m1m.unmetGates.length > 0) {
+      lines.push(
+        `UNMET / NON-BLUFF GATES: ${[...coupled15m5m1m.conflictReasons, ...coupled15m5m1m.unmetGates].join(' | ')}`,
+      );
+    }
+  }
+
   return {
     ok: Object.keys(dossiersByTf).length > 0,
     symbol: tvSymbol,
@@ -1192,6 +1432,8 @@ export async function fetchFull8TfTelemetrySnapshot(
     simulationTimeframe: simFeed?.timeframe ?? '5M',
     precision,
     liveQuote,
+    fourHourPo3,
+    coupled15m5m1m,
   };
 }
 
@@ -1579,6 +1821,8 @@ export async function fetchExtendedHistoricalCandles(
 export async function scanMultiAssetWatchlist(
   timeframeSlot = '15M',
   ruleWeights: RuleWeightRecord[] = [],
+  extraSpecs: WatchlistAssetSpec[] = [],
+  trades: import('../src/lib/learningJournal.ts').TradeRecord[] = [],
 ): Promise<{
   ok: boolean;
   scannedAtUtc: string;
@@ -1589,10 +1833,24 @@ export async function scanMultiAssetWatchlist(
   assets: ScannerAssetSnapshot[];
 }> {
   const ny = getNyKillzoneStatus();
+  const mergedSpecs: WatchlistAssetSpec[] = [];
+  const seenSpecs = new Set<string>();
+  for (const spec of [...SCANNER_WATCHLIST, ...extraSpecs]) {
+    const canon = normalizeTradingViewSymbol(spec.symbol);
+    if (!seenSpecs.has(canon)) {
+      seenSpecs.add(canon);
+      mergedSpecs.push({
+        ...spec,
+        symbol: canon,
+        correlatedSymbol: normalizeTradingViewSymbol(spec.correlatedSymbol),
+      });
+    }
+  }
+
   const uniqueSymbols = Array.from(
     new Set([
-      ...SCANNER_WATCHLIST.map((w) => w.symbol),
-      ...SCANNER_WATCHLIST.map((w) => w.correlatedSymbol),
+      ...mergedSpecs.map((w) => w.symbol),
+      ...mergedSpecs.map((w) => w.correlatedSymbol),
     ]),
   );
 
@@ -1604,7 +1862,7 @@ export async function scanMultiAssetWatchlist(
   );
   const feedMap = new Map<string, LiveFeedResult | null>(feedEntries);
 
-  const assets = SCANNER_WATCHLIST.map((spec) => {
+  const assets = mergedSpecs.map((spec) => {
     const primary = feedMap.get(spec.symbol);
     const correlated = feedMap.get(spec.correlatedSymbol);
     return scoreScannerAsset({
@@ -1614,6 +1872,7 @@ export async function scanMultiAssetWatchlist(
       primaryCandles: primary?.candles ?? [],
       correlatedCandles: correlated?.candles ?? [],
       ruleWeights,
+      trades,
       error: primary?.error,
     });
   }).sort((a, b) => b.score - a.score);

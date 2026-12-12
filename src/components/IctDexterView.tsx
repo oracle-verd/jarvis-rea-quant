@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   BookmarkPlus,
   Calculator,
@@ -42,23 +43,48 @@ import {
   TV_TIMEFRAMES,
   TvTimeframeOption,
 } from '../lib/ictDexter';
+import { compactFramesPayload, parseJsonResponseSafe } from '../lib/httpUtils';
 import {
   type AssetDossier,
   type AssetDossierSummary,
   getIpdaTimeEngineState,
+  parseMasterAnalysisLevels,
 } from '../lib/ipdaEngine';
 import { type RuleWeightRecord, type TradeRecord } from '../lib/learningJournal';
 import { LiveMtfPairResponse, renderLiveFeedChartImage } from '../lib/liveChartRenderer';
+import { type MacroBlackoutAssessment } from '../lib/macroCalendar';
 import {
   type DayTraderBudgetAndRiskResult,
   deriveQuantBracketFromSetup,
   type TimeMachineResult,
 } from '../lib/dayTraderQuant';
+import { parseMasterStandardReport } from '../lib/masterReportParser';
+import {
+  analyzeCoupled15m5m1m,
+  analyzeFourHourPo3,
+  buildSampleCoupledStack,
+  type Coupled15m5m1mAnalysis,
+  type FourHourPo3Analysis,
+} from '../lib/ictPo3MtfEngine';
+import {
+  formatCoupledMtfAndPo3ForPrompt,
+  formatDexterLabContextForPrompt,
+  reconcileSection10AndDexterLab,
+} from '../lib/modelReconciler';
 import { filterFramesForSymbol, verifyChartLoadReadiness } from '../lib/priceIntegrity';
+import {
+  buildUnifiedIctSynthesis,
+  type FinalUnifiedTradeReport,
+} from '../lib/unifiedIctSynthesis';
+import { FinalUnifiedReportCard } from './FinalUnifiedReportCard';
 import { FiveMinSdOverlayChart } from './FiveMinSdOverlayChart';
 import { MasterStandardReport } from './MasterStandardReport';
+import { ReconciliationCard, type ReconciliationStagingGateProps } from './ReconciliationCard';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import { CapturedChartFrame, TradingViewChartPanel } from './TradingViewChartPanel';
-import { type JournalStats, type ThemeMode } from './types';
+import { type JournalStats, type ThemeMode, type TradingWorkspace } from './types';
+
+const INITIAL_NQ_COUPLED = buildSampleCoupledStack('NQ');
 
 interface DayTraderSkillStatusView {
   installed: boolean;
@@ -142,6 +168,8 @@ interface IctDexterViewProps {
     options?: { contextNote?: string; announce?: boolean },
   ) => boolean;
   themeMode?: ThemeMode;
+  activeWorkspace?: TradingWorkspace | null;
+  onRefreshWorkspaceState?: () => Promise<void>;
   ictDirective?: { nonce: number; directive: IctVoiceDirective } | null;
   appContextSummary?: string;
   onIctTelemetryChange?: (telemetry: IctDeskTelemetrySummary) => void;
@@ -170,6 +198,8 @@ export function IctDexterView({
   onSpeakTextReply,
   onSendLiveVisionFrame,
   themeMode = 'dark',
+  activeWorkspace = null,
+  onRefreshWorkspaceState,
   ictDirective = null,
   appContextSummary = '',
   onIctTelemetryChange,
@@ -193,12 +223,17 @@ export function IctDexterView({
   const [speakCopilotReplies, setSpeakCopilotReplies] = useState(true);
   const [copilotMessages, setCopilotMessages] = useState<CopilotMessage[]>([]);
 
-  // Quantitative OHLC + DexterLab engine state + Dedicated Real 5M Overlay state
+  // Quantitative OHLC + DexterLab engine state + Dedicated Coupled Multi-TF (4H/15M/5M/1M) Overlay state
   const [symbol, setSymbol] = useState('US100');
   const [timeframe, setTimeframe] = useState('5M');
   const [htfBias, setHtfBias] = useState<Bias>('BEARISH');
   const [candles, setCandles] = useState<Candle[]>(SAMPLE_NQ_BEARISH_CANDLES);
   const [real5mCandles, setReal5mCandles] = useState<Candle[]>(SAMPLE_NQ_BEARISH_CANDLES);
+  const [candles4h, setCandles4h] = useState<Candle[]>(INITIAL_NQ_COUPLED.candles4h);
+  const [candles15m, setCandles15m] = useState<Candle[]>(INITIAL_NQ_COUPLED.candles15m);
+  const [candles1m, setCandles1m] = useState<Candle[]>(INITIAL_NQ_COUPLED.candles1m);
+  const [fourHourPo3, setFourHourPo3] = useState<FourHourPo3Analysis | null>(null);
+  const [coupledMtf, setCoupledMtf] = useState<Coupled15m5m1mAnalysis | null>(null);
   const [fiveMinSource, setFiveMinSource] = useState<string>('sample');
   const [fiveMinPrecision, setFiveMinPrecision] = useState<number>(2);
   const [fiveMinDossier, setFiveMinDossier] = useState<TimeframeIctDossier | null>(null);
@@ -249,6 +284,12 @@ export function IctDexterView({
   const [researchTicker, setResearchTicker] = useState('NVDA');
   const [researchLoading, setResearchLoading] = useState(false);
   const [researchResult, setResearchResult] = useState<string | null>(null);
+  const [macroAssessment, setMacroAssessment] = useState<MacroBlackoutAssessment | null>(null);
+  const [stagingPaper, setStagingPaper] = useState(false);
+  const [stageFeedback, setStageFeedback] = useState<string | null>(null);
+  const [dossiersByTf, setDossiersByTf] = useState<Partial<Record<string, TimeframeIctDossier>>>({});
+  const [serverUnifiedSynthesis, setServerUnifiedSynthesis] = useState<FinalUnifiedTradeReport | null>(null);
+  const [htfBiasUserLocked, setHtfBiasUserLocked] = useState(false);
 
   const framesRef = useRef<UploadedFrame[]>(frames);
   framesRef.current = frames;
@@ -257,6 +298,7 @@ export function IctDexterView({
   const accountBudgetRef = useRef<string>(accountBudgetInput);
   accountBudgetRef.current = accountBudgetInput;
   const simSeqRef = useRef(0);
+  const overlaySyncSeqRef = useRef(0);
   const cancelAutoScanRef = useRef(false);
   const pixelCapturerRef = useRef<((tfSlot: string) => boolean) | null>(null);
   const lastLoadedTvKeyRef = useRef<string | null>(null);
@@ -270,6 +312,7 @@ export function IctDexterView({
     const normalized = normalizeTradingViewSymbol(canonicalSym);
     activeTvSymbolRef.current = normalized;
     simSeqRef.current += 1;
+    overlaySyncSeqRef.current += 1;
     lastLoadedTvKeyRef.current = null;
     if (tvLoadWaiterRef.current) {
       const resolve = tvLoadWaiterRef.current.resolve;
@@ -287,9 +330,18 @@ export function IctDexterView({
     setFiveMinDossier(null);
     setFiveMinFeedError(null);
     setVerifyFeedback(null);
+    setStageFeedback(null);
+    setDossiersByTf({});
+    setServerUnifiedSynthesis(null);
+    setHtfBiasUserLocked(false);
+    setFourHourPo3(null);
+    setCoupledMtf(null);
     if (clearMarketCandles) {
       setCandles([]);
       setReal5mCandles([]);
+      setCandles4h([]);
+      setCandles15m([]);
+      setCandles1m([]);
       setFiveMinSource('pending');
       setFiveMinPrecision(inferPrecisionForSym(normalized, 2));
       setAnchorHighInput('');
@@ -298,6 +350,23 @@ export function IctDexterView({
     }
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/macro-calendar?symbol=${encodeURIComponent(tvSymbol)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { ok?: boolean; assessment?: MacroBlackoutAssessment | null } | null) => {
+        if (active && data?.ok) {
+          setMacroAssessment(data.assessment ?? null);
+        }
+      })
+      .catch(() => {
+        // Keep UI resilient if calendar network is offline
+      });
+    return () => {
+      active = false;
+    };
+  }, [tvSymbol]);
+
   const ipdaTimeLive = useMemo(() => {
     if (latestLiveSnap?.ipdaTime) return latestLiveSnap.ipdaTime;
     return getIpdaTimeEngineState(
@@ -305,6 +374,326 @@ export function IctDexterView({
       isDerivSyntheticSymbol(tvSymbol) || isWeltradeSymbol(tvSymbol),
     );
   }, [latestLiveSnap?.ipdaTime, tvSymbol]);
+
+  const activeReconciliation = useMemo(() => {
+    const parsedLevels = aiReport ? parseMasterAnalysisLevels(aiReport) : null;
+    const parsedReport = aiReport ? parseMasterStandardReport(aiReport) : null;
+    return reconcileSection10AndDexterLab({
+      symbol: tvSymbol,
+      section10: parsedReport
+        ? {
+            operationalStatus: parsedReport.operationalStatus,
+            parsedLevels,
+          }
+        : null,
+      dexterAnalysis: analysis,
+    });
+  }, [aiReport, analysis, tvSymbol]);
+
+  const handleStageReconciledToPaperDesk = useCallback(
+    async (opts?: { overrideMacroBlackout?: boolean }) => {
+      if (stagingPaper) return;
+      const parsedLevels = aiReport ? parseMasterAnalysisLevels(aiReport) : null;
+      const useDexter =
+        activeReconciliation.dexterDirection !== 'WAIT' && Boolean(analysis?.executionPlan);
+      const useSec10 =
+        !useDexter &&
+        activeReconciliation.section10Direction !== 'WAIT' &&
+        parsedLevels?.entryPrice !== null &&
+        parsedLevels?.stopLoss !== null;
+
+      let side: 'LONG' | 'SHORT' | null = null;
+      let entryPrice: number | null = null;
+      let stopLoss: number | null = null;
+      let tp1: number | null = null;
+      let tp2: number | null = null;
+      let tp3: number | undefined;
+      let confluenceScore = 7;
+
+      if (useDexter && analysis?.executionPlan) {
+        side = activeReconciliation.dexterDirection === 'BUY' ? 'LONG' : 'SHORT';
+        entryPrice = analysis.executionPlan.entry;
+        stopLoss = analysis.executionPlan.stopLoss;
+        tp1 = analysis.executionPlan.tp1Neg1_0Sd;
+        tp2 = analysis.executionPlan.tp2Neg2_0Sd;
+        tp3 = analysis.executionPlan.runnerNeg4_0Sd;
+        confluenceScore = analysis.confluenceScore;
+      } else if (useSec10 && parsedLevels) {
+        side = activeReconciliation.section10Direction === 'BUY' ? 'LONG' : 'SHORT';
+        entryPrice = parsedLevels.entryPrice;
+        stopLoss = parsedLevels.stopLoss;
+        const dist = Math.abs((entryPrice ?? 0) - (stopLoss ?? 0));
+        tp1 = parsedLevels.tp1 ?? (side === 'LONG' ? (entryPrice ?? 0) + dist : (entryPrice ?? 0) - dist);
+        tp2 = parsedLevels.tp2 ?? (side === 'LONG' ? (entryPrice ?? 0) + dist * 2 : (entryPrice ?? 0) - dist * 2);
+        tp3 = parsedLevels.tp3 ?? undefined;
+        confluenceScore = parsedLevels.confluenceScore ?? 7;
+      }
+
+      if (!side || entryPrice === null || stopLoss === null || tp1 === null || tp2 === null) {
+        setStageFeedback('Missing valid Entry / Stop Loss levels to stage.');
+        return;
+      }
+
+      const maxRisk = activeWorkspace?.maxRiskPct ?? 1.0;
+      const riskPct =
+        activeReconciliation.status === 'ONE_SIDED_PENDING'
+          ? Math.max(0.25, Math.round((maxRisk / 2) * 100) / 100)
+          : maxRisk;
+
+      setStagingPaper(true);
+      setStageFeedback(null);
+      try {
+        const resp = await fetch('/api/paper-desk/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: tvSymbol,
+            side,
+            entryPrice,
+            stopLoss,
+            tp1,
+            tp2,
+            tp3,
+            riskPct,
+            partialTp1Pct: 50,
+            confluenceScore,
+            source: 'ICT_10_SECTION',
+            killzone: ipdaTimeLive.activeMacroWindow ?? ipdaTimeLive.macroQuarter,
+            rationale: `${activeReconciliation.badgeLabel}: ${activeReconciliation.headline}`,
+            overrideMacroBlackout: Boolean(opts?.overrideMacroBlackout),
+          }),
+        });
+        const data = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
+          resp,
+          'Paper Desk staging',
+        );
+        if (resp.ok && data.ok) {
+          setStageFeedback(
+            `Staged ${side} ${tvSymbol} @ ${entryPrice} (${riskPct.toFixed(2)}% risk, 50% TP1 partial) to Paper Desk.`,
+          );
+          await onRefreshWorkspaceState?.();
+        } else {
+          setStageFeedback(data.error ?? 'Paper Desk staging blocked by risk/correlation guard.');
+        }
+      } finally {
+        setStagingPaper(false);
+      }
+    },
+    [
+      activeReconciliation,
+      activeWorkspace?.maxRiskPct,
+      aiReport,
+      analysis,
+      ipdaTimeLive.activeMacroWindow,
+      ipdaTimeLive.macroQuarter,
+      onRefreshWorkspaceState,
+      stagingPaper,
+      tvSymbol,
+    ],
+  );
+
+  const handleStageUnifiedTrade = useCallback(
+    async (report: FinalUnifiedTradeReport, opts?: { overrideMacroBlackout?: boolean }) => {
+      if (stagingPaper) return;
+      if (
+        !report.side ||
+        report.entryPrice === null ||
+        report.stopLoss === null ||
+        report.tp1 === null ||
+        report.tp2 === null
+      ) {
+        setStageFeedback('Missing valid Entry / Stop Loss levels to stage unified setup.');
+        return;
+      }
+      setStagingPaper(true);
+      setStageFeedback(null);
+      try {
+        const resp = await fetch('/api/paper-desk/open', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            symbol: report.symbol,
+            side: report.side,
+            entryPrice: report.entryPrice,
+            stopLoss: report.stopLoss,
+            tp1: report.tp1,
+            tp2: report.tp2,
+            tp3: report.tp3 ?? undefined,
+            riskPct: Math.min(activeWorkspace?.maxRiskPct ?? 1.0, Math.max(0.25, report.suggestedRiskPct || 0.5)),
+            partialTp1Pct: 50,
+            confluenceScore: report.confidenceScore,
+            source: aiReport ? 'ICT_10_SECTION' : 'SCANNER_SIGNAL',
+            killzone: ipdaTimeLive.activeMacroWindow ?? ipdaTimeLive.macroQuarter,
+            rationale: report.executiveVerdictLine,
+            overrideMacroBlackout: Boolean(opts?.overrideMacroBlackout),
+          }),
+        });
+        const data = await parseJsonResponseSafe<{ ok?: boolean; error?: string }>(
+          resp,
+          'Unified Paper Desk staging',
+        );
+        if (resp.ok && data.ok) {
+          setStageFeedback(
+            `Staged ${report.side} ${report.symbol} @ ${report.entryPrice} (${report.suggestedRiskPct.toFixed(2)}% risk) to Paper Desk.`,
+          );
+          await onRefreshWorkspaceState?.();
+        } else {
+          setStageFeedback(data.error ?? 'Paper Desk staging blocked by risk/correlation guard.');
+        }
+      } finally {
+        setStagingPaper(false);
+      }
+    },
+    [
+      activeWorkspace?.maxRiskPct,
+      aiReport,
+      ipdaTimeLive.activeMacroWindow,
+      ipdaTimeLive.macroQuarter,
+      onRefreshWorkspaceState,
+      stagingPaper,
+    ],
+  );
+
+  const liveUnifiedSynthesis = useMemo(() => {
+    const canonical = normalizeTradingViewSymbol(tvSymbol);
+    if (
+      serverUnifiedSynthesis &&
+      aiReport &&
+      normalizeTradingViewSymbol(serverUnifiedSynthesis.symbol) === canonical
+    ) {
+      return serverUnifiedSynthesis;
+    }
+    const livePrice =
+      real5mCandles[real5mCandles.length - 1]?.close ??
+      latestLiveSnap?.primary?.metrics?.lastClose ??
+      latestLiveSnap?.primary?.liveQuote?.mid ??
+      null;
+    return buildUnifiedIctSynthesis({
+      symbol: canonical,
+      correlatedSymbol: correlatedSmtSymbol,
+      timeframe: activeTvTf.slotName,
+      livePrice,
+      precision: fiveMinPrecision,
+      dossiersByTf,
+      dexterAnalysis: analysis,
+      fourHourPo3,
+      coupledMtf,
+      masterReportMarkdown: aiReport,
+      ipdaLookback: latestLiveSnap?.ipdaLookback ?? null,
+      ipdaTime: ipdaTimeLive,
+      macroAssessment,
+      dayTraderSuite,
+      assetDossier: dossier,
+      smtComparisonSummary: latestLiveSnap?.smtComparisonSummary ?? null,
+      maxWorkspaceRiskPct: activeWorkspace?.maxRiskPct ?? 1.0,
+    });
+  }, [
+    activeTvTf.slotName,
+    activeWorkspace?.maxRiskPct,
+    aiReport,
+    analysis,
+    correlatedSmtSymbol,
+    coupledMtf,
+    dayTraderSuite,
+    dossier,
+    dossiersByTf,
+    fiveMinPrecision,
+    fourHourPo3,
+    ipdaTimeLive,
+    latestLiveSnap?.ipdaLookback,
+    latestLiveSnap?.primary?.liveQuote?.mid,
+    latestLiveSnap?.primary?.metrics?.lastClose,
+    latestLiveSnap?.smtComparisonSummary,
+    macroAssessment,
+    real5mCandles,
+    serverUnifiedSynthesis,
+    tvSymbol,
+  ]);
+
+  const stagingGate: ReconciliationStagingGateProps = useMemo(() => {
+    const parsedLevels = aiReport ? parseMasterAnalysisLevels(aiReport) : null;
+    const useDexter =
+      activeReconciliation.dexterDirection !== 'WAIT' && Boolean(analysis?.executionPlan);
+    const useSec10 =
+      !useDexter &&
+      activeReconciliation.section10Direction !== 'WAIT' &&
+      parsedLevels?.entryPrice !== null &&
+      parsedLevels?.stopLoss !== null;
+
+    let side: 'LONG' | 'SHORT' | null = null;
+    let entry: number | null = null;
+    let stopLoss: number | null = null;
+    let tp1: number | null = null;
+    let tp2: number | null = null;
+
+    if (useDexter && analysis?.executionPlan) {
+      side = activeReconciliation.dexterDirection === 'BUY' ? 'LONG' : 'SHORT';
+      entry = analysis.executionPlan.entry;
+      stopLoss = analysis.executionPlan.stopLoss;
+      tp1 = analysis.executionPlan.tp1Neg1_0Sd;
+      tp2 = analysis.executionPlan.tp2Neg2_0Sd;
+    } else if (useSec10 && parsedLevels) {
+      side = activeReconciliation.section10Direction === 'BUY' ? 'LONG' : 'SHORT';
+      entry = parsedLevels.entryPrice;
+      stopLoss = parsedLevels.stopLoss;
+      const dist = Math.abs((entry ?? 0) - (stopLoss ?? 0));
+      tp1 = parsedLevels.tp1 ?? (side === 'LONG' ? (entry ?? 0) + dist : (entry ?? 0) - dist);
+      tp2 = parsedLevels.tp2 ?? (side === 'LONG' ? (entry ?? 0) + dist * 2 : (entry ?? 0) - dist * 2);
+    }
+
+    const maxRisk = activeWorkspace?.maxRiskPct ?? 1.0;
+    const halfRiskMode = activeReconciliation.status === 'ONE_SIDED_PENDING';
+    const suggestedRiskPct = halfRiskMode
+      ? Math.max(0.25, Math.round((maxRisk / 2) * 100) / 100)
+      : maxRisk;
+    const capital = activeWorkspace?.startingCapitalUsd ?? 100_000;
+    const units =
+      entry !== null && stopLoss !== null && Math.abs(entry - stopLoss) > 0
+        ? Math.round(((capital * (suggestedRiskPct / 100)) / Math.abs(entry - stopLoss)) * 10000) / 10000
+        : null;
+
+    const lockedByConflict = activeReconciliation.status === 'TIMEFRAME_CONFLICT_STANDBY';
+    const lockedByStandby = activeReconciliation.status === 'BOTH_STANDBY';
+    const canStage =
+      !lockedByConflict &&
+      !lockedByStandby &&
+      side !== null &&
+      entry !== null &&
+      stopLoss !== null;
+    const macroInBlackout = Boolean(
+      activeWorkspace?.macroBlackoutPauseEnabled !== false && macroAssessment?.inBlackout,
+    );
+
+    return {
+      canStage,
+      lockedByConflict,
+      lockedByStandby,
+      macroInBlackout,
+      macroReason: macroAssessment?.reason ?? null,
+      side,
+      entry,
+      stopLoss,
+      tp1,
+      tp2,
+      units,
+      suggestedRiskPct,
+      halfRiskMode,
+      staging: stagingPaper,
+      feedback: stageFeedback,
+      onStage: (opts) => void handleStageReconciledToPaperDesk(opts),
+    };
+  }, [
+    activeReconciliation,
+    activeWorkspace?.macroBlackoutPauseEnabled,
+    activeWorkspace?.maxRiskPct,
+    activeWorkspace?.startingCapitalUsd,
+    aiReport,
+    analysis,
+    handleStageReconciledToPaperDesk,
+    macroAssessment,
+    stageFeedback,
+    stagingPaper,
+  ]);
 
   const isM1Ready = useMemo(
     () => isTopDownExecutionReady(frames.map((f) => f.timeframe)),
@@ -333,6 +722,12 @@ export function IctDexterView({
     customSlBuffer = slBufferInput,
     customTf = timeframe,
     customPrecision?: number,
+    customCoupled?: {
+      candles4h?: Candle[];
+      candles15m?: Candle[];
+      candles5m?: Candle[];
+      candles1m?: Candle[];
+    },
   ) {
     // Prevent running calculations on stale US100/EURUSD bars if the user typed a different Quant Symbol
     const requestedCanonical = normalizeTradingViewSymbol(customSymbol);
@@ -343,7 +738,7 @@ export function IctDexterView({
     }
     if (!Array.isArray(customCandles) || customCandles.length < 5) {
       setEngineError(
-        `No verified ${customTf} OHLC candles loaded for ${customSymbol} yet. Click "Sync 5M" or inspect the Live Terminal chart first.`,
+        `No verified ${customTf} OHLC candles loaded for ${customSymbol} yet. Click "Sync MTF" or inspect the Live Terminal chart first.`,
       );
       return;
     }
@@ -354,12 +749,21 @@ export function IctDexterView({
       typeof customPrecision === 'number'
         ? customPrecision
         : inferPrecisionForSym(customSymbol, fiveMinPrecision);
+    const c4h = customCoupled?.candles4h ?? candles4h;
+    const c15m = customCoupled?.candles15m ?? candles15m;
+    const c5m = customCoupled?.candles5m ?? (customTf.toUpperCase() === '5M' ? customCandles : real5mCandles);
+    const c1m = customCoupled?.candles1m ?? candles1m;
+
     try {
       const resp = await fetch('/api/ict/analyze-candles', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           candles: customCandles,
+          candles4h: c4h,
+          candles15m: c15m,
+          candles5m: c5m,
+          candles1m: c1m,
           symbol: customSymbol,
           timeframe: customTf,
           htfBias: customBias,
@@ -369,13 +773,46 @@ export function IctDexterView({
           precision: derivedPrecision,
         }),
       });
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<
+        IctSetupAnalysis & {
+          error?: string;
+          fourHourPo3?: FourHourPo3Analysis | null;
+          coupledMtf?: Coupled15m5m1mAnalysis | null;
+        }
+      >(resp, 'ICT/DexterLab analysis');
       if (!resp.ok || !data.ok) {
         setEngineError(data.error ?? 'Failed to run ICT/DexterLab engine.');
         return;
       }
       const computed = data as IctSetupAnalysis;
       setAnalysis(computed);
+      if (data.fourHourPo3) {
+        setFourHourPo3(data.fourHourPo3);
+      } else if (c4h.length >= 3) {
+        setFourHourPo3(
+          analyzeFourHourPo3({
+            candles4h: c4h,
+            livePrice: c1m.slice(-1)[0]?.close ?? customCandles.slice(-1)[0]?.close ?? null,
+            precision: derivedPrecision,
+          }),
+        );
+      }
+      if (data.coupledMtf) {
+        setCoupledMtf(data.coupledMtf);
+      } else if (c15m.length >= 5 || c5m.length >= 5 || c1m.length >= 5) {
+        setCoupledMtf(
+          analyzeCoupled15m5m1m({
+            symbol: customSymbol,
+            candles15m: c15m,
+            candles5m: c5m,
+            candles1m: c1m,
+            candles4h: c4h,
+            htfDailyBias: customBias,
+            slBuffer: Number(customSlBuffer || 0),
+            precision: derivedPrecision,
+          }),
+        );
+      }
       const bracket = deriveQuantBracketFromSetup({
         candles: customCandles,
         analysis: computed,
@@ -452,16 +889,18 @@ export function IctDexterView({
           precision: derivedPrec,
         }),
       });
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<
+        { ok?: boolean; error?: string } & Partial<DayTraderValidationSuite>
+      >(resp, 'Monte Carlo simulation');
       if (simSeq !== simSeqRef.current) return;
-      if (!resp.ok || !data.ok) {
+      if (!resp.ok || !data.ok || !data.timeMachine || !data.riskGate) {
         setSimError(data.error ?? 'Monte Carlo simulation failed.');
         return;
       }
       setDayTraderSuite({
         timeMachine: data.timeMachine,
         riskGate: data.riskGate,
-        promptDigest: data.promptDigest,
+        promptDigest: data.promptDigest ?? '',
         bracketLabel,
       });
     } catch (err) {
@@ -488,7 +927,10 @@ export function IctDexterView({
           member: 'pelosi',
         }),
       });
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<{ error?: string; payload?: unknown }>(
+        resp,
+        'Equity catalyst lookup',
+      );
       if (data.error && !data.payload) {
         setResearchResult(`ERROR: ${data.error}`);
       } else {
@@ -506,7 +948,11 @@ export function IctDexterView({
       const qs = new URLSearchParams({ symbol: normalizeTradingViewSymbol(targetSym) });
       const resp = await fetch(`/api/ict/asset-ledger?${qs.toString()}`);
       if (!resp.ok) return;
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<{
+        ok?: boolean;
+        dossier?: AssetDossier | null;
+        summaries?: AssetDossierSummary[];
+      }>(resp, 'Asset ledger load');
       if (data.ok) {
         setDossier(data.dossier ?? null);
         setAllSummaries(data.summaries ?? []);
@@ -530,7 +976,16 @@ export function IctDexterView({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ symbol: targetSym, auditLatestWithGemini: true }),
       });
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<{
+        dossier?: AssetDossier | null;
+        summaries?: AssetDossierSummary[];
+        journal?: { trades: TradeRecord[]; ruleWeights: RuleWeightRecord[] };
+        journalStats?: JournalStats;
+        liveSnapshotSummary?: string;
+        evaluatedCount?: number;
+        journalSyncedCount?: number;
+        error?: string;
+      }>(resp, 'Verify asset outcomes');
       if (resp.ok) {
         setDossier(data.dossier ?? null);
         setAllSummaries(data.summaries ?? []);
@@ -617,8 +1072,13 @@ export function IctDexterView({
           lastKnownPrice: latestLiveSnap?.primary?.metrics?.lastClose ?? undefined,
         }),
       });
-      const data = await resp.json();
-      if (resp.ok && data.ok) {
+      const data = await parseJsonResponseSafe<{
+        ok?: boolean;
+        error?: string;
+        dossier?: AssetDossier;
+        summaries?: AssetDossierSummary[];
+      }>(resp, 'Save thesis');
+      if (resp.ok && data.ok && data.dossier) {
         setDossier(data.dossier);
         setAllSummaries(data.summaries ?? []);
         setThesisNotes('');
@@ -636,7 +1096,10 @@ export function IctDexterView({
     const encodedSym = encodeURIComponent(tvSymbol);
     const resp = await fetch(`/api/ict/asset-ledger/${encodedSym}/${analysisId}`, { method: 'DELETE' });
     if (resp.ok) {
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<{
+        dossier?: AssetDossier | null;
+        summaries?: AssetDossierSummary[];
+      }>(resp, 'Delete analysis record');
       setDossier(data.dossier ?? null);
       setAllSummaries(data.summaries ?? []);
     }
@@ -645,6 +1108,7 @@ export function IctDexterView({
   const syncReal5mOverlay = useCallback(
     async (targetSym: string, targetCorrSym: string, alsoUpdateQuant = true): Promise<LiveMtfPairResponse | null> => {
       const canonicalTarget = normalizeTradingViewSymbol(targetSym);
+      const syncSeq = ++overlaySyncSeqRef.current;
       setFiveMinSyncLoading(true);
       setFiveMinFeedError(null);
       try {
@@ -652,11 +1116,15 @@ export function IctDexterView({
           symbol: canonicalTarget,
           tf: '5M',
           correlated: normalizeTradingViewSymbol(targetCorrSym),
+          coupled: '1',
         });
         const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
         if (!resp.ok) return null;
-        const snap = (await resp.json()) as LiveMtfPairResponse;
-        if (normalizeTradingViewSymbol(activeTvSymbolRef.current) !== canonicalTarget) {
+        const snap = await parseJsonResponseSafe<LiveMtfPairResponse>(resp, 'Coupled 4H/15M/5M/1M candles');
+        if (
+          overlaySyncSeqRef.current !== syncSeq ||
+          normalizeTradingViewSymbol(activeTvSymbolRef.current) !== canonicalTarget
+        ) {
           return null;
         }
 
@@ -675,6 +1143,28 @@ export function IctDexterView({
         const prec = snap.primary?.precision ?? inferPrecisionForSym(targetSym, 2);
         setFiveMinPrecision(prec);
 
+        const f4h = snap.coupledFrames?.['4H'];
+        const f15m = snap.coupledFrames?.['15M'];
+        const f1m = snap.coupledFrames?.['1M'];
+        const c4h = f4h?.ok ? f4h.candles.slice(-24) : [];
+        const c15m = f15m?.ok ? f15m.candles.slice(-45) : [];
+        const c1m = f1m?.ok ? f1m.candles.slice(-45) : [];
+        setCandles4h(c4h);
+        setCandles15m(c15m);
+        setCandles1m(c1m);
+
+        const extraDossiers: Partial<Record<string, TimeframeIctDossier>> = {};
+        if (f4h?.ictDossier) extraDossiers['4H'] = f4h.ictDossier;
+        if (f15m?.ictDossier) extraDossiers['15M'] = f15m.ictDossier;
+        if (snap.primary?.ictDossier) extraDossiers['5M'] = snap.primary.ictDossier;
+        if (f1m?.ictDossier) extraDossiers['1M'] = f1m.ictDossier;
+        if (Object.keys(extraDossiers).length > 0) {
+          setDossiersByTf((prev) => ({ ...prev, ...extraDossiers }));
+        }
+
+        if (snap.fourHourPo3 !== undefined) setFourHourPo3(snap.fourHourPo3 ?? null);
+        if (snap.coupled15m5m1m !== undefined) setCoupledMtf(snap.coupled15m5m1m ?? null);
+
         if (!snap.primary?.ok || snap.primary.candles.length < 5) {
           setReal5mCandles([]);
           setFiveMinSource(snap.primary?.liveQuote?.ok ? 'live_ws_quote' : 'unavailable');
@@ -690,7 +1180,7 @@ export function IctDexterView({
             const mid = snap.primary?.liveQuote?.mid;
             if (typeof mid === 'number' && Number.isFinite(mid)) {
               setEngineError(
-                `5M OHLC bars temporarily rate-limited for ${canonicalTarget}; verified Live WS Spot is ${mid.toFixed(prec)}. Retry Sync 5M shortly or view Live Terminal 5M.`,
+                `5M OHLC bars temporarily rate-limited for ${canonicalTarget}; verified Live WS Spot is ${mid.toFixed(prec)}. Retry Sync MTF shortly or view Live Terminal.`,
               );
             }
           }
@@ -706,13 +1196,17 @@ export function IctDexterView({
         if (alsoUpdateQuant && snap.primary.metrics) {
           const m = snap.primary.metrics;
           const derivedBias: Bias =
-            snap.primary.latestSweep?.expectedDirection === 'BEARISH'
-              ? 'BEARISH'
-              : snap.primary.latestSweep?.expectedDirection === 'BULLISH'
-                ? 'BULLISH'
-                : m.zoneLabel === 'PREMIUM'
+            snap.coupled15m5m1m?.bias && snap.coupled15m5m1m.bias !== 'NO_TRADE_WAIT'
+              ? snap.coupled15m5m1m.bias
+              : snap.fourHourPo3?.ok && snap.fourHourPo3.bias !== 'NEUTRAL'
+                ? snap.fourHourPo3.bias
+                : snap.primary.latestSweep?.expectedDirection === 'BEARISH'
                   ? 'BEARISH'
-                  : 'BULLISH';
+                  : snap.primary.latestSweep?.expectedDirection === 'BULLISH'
+                    ? 'BULLISH'
+                    : m.zoneLabel === 'PREMIUM'
+                      ? 'BEARISH'
+                      : 'BULLISH';
           const shortSym = snap.primary.tvSymbol.split(':')[1] ?? snap.primary.tvSymbol;
           const highStr = m.rangeHigh.toFixed(prec);
           const lowStr = m.rangeLow.toFixed(prec);
@@ -735,6 +1229,12 @@ export function IctDexterView({
             slBufStr,
             '5M',
             prec,
+            {
+              candles4h: c4h,
+              candles15m: c15m,
+              candles5m: slice5m,
+              candles1m: c1m,
+            },
           );
         }
         return snap;
@@ -800,13 +1300,35 @@ export function IctDexterView({
     }
     if (preset === 'NQ') {
       resetAssetScopedState('CAPITALCOM:US100', false);
+      const stack = buildSampleCoupledStack('NQ');
+      const po3Sample = analyzeFourHourPo3({
+        candles4h: stack.candles4h,
+        livePrice: stack.candles1m[stack.candles1m.length - 1]?.close ?? null,
+        precision: 2,
+      });
+      const coupledSample = analyzeCoupled15m5m1m({
+        symbol: 'NQ1!',
+        candles15m: stack.candles15m,
+        candles5m: stack.candles5m,
+        candles1m: stack.candles1m,
+        candles4h: stack.candles4h,
+        fourHourPo3: po3Sample,
+        htfDailyBias: 'BEARISH',
+        slBuffer: 0.5,
+        precision: 2,
+      });
       setTvSymbol('CAPITALCOM:US100');
       setCorrelatedSmtSymbol('CAPITALCOM:US500');
       setSymbol('NQ1!');
       setTimeframe('5M');
       setHtfBias('BEARISH');
-      setCandles(SAMPLE_NQ_BEARISH_CANDLES);
-      setReal5mCandles(SAMPLE_NQ_BEARISH_CANDLES);
+      setCandles(stack.candles5m);
+      setReal5mCandles(stack.candles5m);
+      setCandles4h(stack.candles4h);
+      setCandles15m(stack.candles15m);
+      setCandles1m(stack.candles1m);
+      setFourHourPo3(po3Sample);
+      setCoupledMtf(coupledSample);
       setFiveMinSource('sample');
       setFiveMinPrecision(2);
       setFiveMinDossier(null);
@@ -814,7 +1336,7 @@ export function IctDexterView({
       setAnchorLowInput('21380.0');
       setSlBufferInput('0.5');
       void runQuantitativeEngine(
-        SAMPLE_NQ_BEARISH_CANDLES,
+        stack.candles5m,
         'BEARISH',
         '21456.5',
         '21380.0',
@@ -822,17 +1344,40 @@ export function IctDexterView({
         '0.5',
         '5M',
         2,
+        stack,
       );
       void fetchAndCaptureTf('CAPITALCOM:US100', 'CAPITALCOM:US500', activeTvTf.slotName, false, false);
     } else {
       resetAssetScopedState('FX:EURUSD', false);
+      const stack = buildSampleCoupledStack('EURUSD');
+      const po3Sample = analyzeFourHourPo3({
+        candles4h: stack.candles4h,
+        livePrice: stack.candles1m[stack.candles1m.length - 1]?.close ?? null,
+        precision: 4,
+      });
+      const coupledSample = analyzeCoupled15m5m1m({
+        symbol: 'EURUSD',
+        candles15m: stack.candles15m,
+        candles5m: stack.candles5m,
+        candles1m: stack.candles1m,
+        candles4h: stack.candles4h,
+        fourHourPo3: po3Sample,
+        htfDailyBias: 'BULLISH',
+        slBuffer: 0.0002,
+        precision: 4,
+      });
       setTvSymbol('FX:EURUSD');
       setCorrelatedSmtSymbol('CAPITALCOM:DXY');
       setSymbol('EURUSD');
       setTimeframe('5M');
       setHtfBias('BULLISH');
-      setCandles(SAMPLE_EURUSD_BULLISH_CANDLES);
-      setReal5mCandles(SAMPLE_EURUSD_BULLISH_CANDLES);
+      setCandles(stack.candles5m);
+      setReal5mCandles(stack.candles5m);
+      setCandles4h(stack.candles4h);
+      setCandles15m(stack.candles15m);
+      setCandles1m(stack.candles1m);
+      setFourHourPo3(po3Sample);
+      setCoupledMtf(coupledSample);
       setFiveMinSource('sample');
       setFiveMinPrecision(4);
       setFiveMinDossier(null);
@@ -840,7 +1385,7 @@ export function IctDexterView({
       setAnchorLowInput('1.0512');
       setSlBufferInput('0.0002');
       void runQuantitativeEngine(
-        SAMPLE_EURUSD_BULLISH_CANDLES,
+        stack.candles5m,
         'BULLISH',
         '1.0562',
         '1.0512',
@@ -848,6 +1393,7 @@ export function IctDexterView({
         '0.0002',
         '5M',
         4,
+        stack,
       );
       void fetchAndCaptureTf('FX:EURUSD', 'CAPITALCOM:DXY', activeTvTf.slotName, false, false);
     }
@@ -888,7 +1434,7 @@ export function IctDexterView({
           correlated: normalizeTradingViewSymbol(targetCorrSym),
         });
         const resp = await fetch(`/api/ict/live-candles?${qs.toString()}`);
-        const snap = (await resp.json()) as LiveMtfPairResponse;
+        const snap = await parseJsonResponseSafe<LiveMtfPairResponse>(resp, `Live ${tfSlot} candles`);
         if (normalizeTradingViewSymbol(activeTvSymbolRef.current) !== canonicalTarget) {
           return null;
         }
@@ -896,6 +1442,14 @@ export function IctDexterView({
 
         if (!snap.primary?.ok || snap.primary.candles.length === 0) {
           return null;
+        }
+
+        if (snap.primary.ictDossier) {
+          const d = snap.primary.ictDossier;
+          setDossiersByTf((prev) => ({ ...prev, [tfSlot]: d }));
+          if (!htfBiasUserLocked && (tfSlot === '4H' || tfSlot === 'Daily') && d.bias !== 'NEUTRAL') {
+            setHtfBias(d.bias);
+          }
         }
 
         if (tfSlot === '5M' && snap.primary.candles.length >= 5) {
@@ -1031,16 +1585,44 @@ export function IctDexterView({
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      const result = String(reader.result ?? '');
-      const commaIdx = result.indexOf(',');
-      const dataBase64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-      handleFrameCaptured({
-        timeframe: selectedSlotTf,
-        mimeType: file.type || 'image/png',
-        dataBase64,
-        previewUrl: result,
-        capturedAtNy: nyTime || undefined,
-      });
+      const rawDataUrl = String(reader.result ?? '');
+      const emitCaptured = (dataUrl: string, mimeType: string) => {
+        const commaIdx = dataUrl.indexOf(',');
+        const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        handleFrameCaptured({
+          timeframe: selectedSlotTf,
+          mimeType,
+          dataBase64,
+          previewUrl: dataUrl,
+          capturedAtNy: nyTime || undefined,
+        });
+      };
+
+      const rawCommaIdx = rawDataUrl.indexOf(',');
+      const rawB64Len = rawCommaIdx >= 0 ? rawDataUrl.length - rawCommaIdx - 1 : rawDataUrl.length;
+      if (rawB64Len <= 450_000) {
+        emitCaptured(rawDataUrl, file.type || 'image/png');
+        return;
+      }
+
+      const img = new Image();
+      img.onload = () => {
+        const maxWidth = 1280;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          emitCaptured(rawDataUrl, file.type || 'image/png');
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const compressedUrl = canvas.toDataURL('image/jpeg', 0.82);
+        emitCaptured(compressedUrl, 'image/jpeg');
+      };
+      img.onerror = () => emitCaptured(rawDataUrl, file.type || 'image/png');
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -1106,6 +1688,18 @@ export function IctDexterView({
           .filter(Boolean)
           .join(' | ');
 
+        const quantModelSummary = [
+          analysis && normalizeTradingViewSymbol(analysis.symbol) === canonicalTvSym
+            ? formatDexterLabContextForPrompt(analysis, canonicalTvSym)
+            : '',
+          coupledMtf?.ok && normalizeTradingViewSymbol(coupledMtf.symbol) === canonicalTvSym
+            ? formatCoupledMtfAndPo3ForPrompt(coupledMtf)
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const compactedFrames = compactFramesPayload(ordered, 8, 8_500_000);
         const resp = await fetch('/api/ict/analyze-charts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1113,7 +1707,7 @@ export function IctDexterView({
             symbol: canonicalTvSym,
             correlatedSymbol: correlatedSmtSymbol,
             tradingViewInterval: activeTvTf.slotName,
-            frames: ordered.map((f) => ({
+            frames: compactedFrames.map((f) => ({
               timeframe: f.timeframe,
               symbol: f.symbol ?? canonicalTvSym,
               source: f.source,
@@ -1127,15 +1721,34 @@ export function IctDexterView({
               anchorLowInput.trim() && real5mCandles.length > 0 ? Number(anchorLowInput) : undefined,
             notes: aiNotes,
             chartStateSummary: chartStateSummary || undefined,
+            quantModelSummary: quantModelSummary || undefined,
             accountBudgetUsd: Number(accountBudgetRef.current) || 5000,
           }),
         });
-        const data = await resp.json();
-        if (!resp.ok || !data.ok) {
+        const data = await parseJsonResponseSafe<{
+          ok?: boolean;
+          error?: string;
+          analysis?: string;
+          dayTraderValidation?: DayTraderValidationSuite | null;
+          dossier?: AssetDossier | null;
+          unifiedSynthesis?: FinalUnifiedTradeReport | null;
+          dossiersByTf?: Partial<Record<string, TimeframeIctDossier>> | null;
+          fourHourPo3?: FourHourPo3Analysis | null;
+          coupledMtf?: Coupled15m5m1mAnalysis | null;
+        }>(resp, '10-Section Report');
+        if (!resp.ok || !data.ok || !data.analysis) {
           setAiError(data.error ?? 'Multimodal chart analysis failed.');
           return;
         }
         setAiReport(data.analysis);
+        if (data.dossiersByTf) {
+          setDossiersByTf((prev) => ({ ...prev, ...data.dossiersByTf }));
+        }
+        if (data.fourHourPo3) setFourHourPo3(data.fourHourPo3);
+        if (data.coupledMtf) setCoupledMtf(data.coupledMtf);
+        if (data.unifiedSynthesis) {
+          setServerUnifiedSynthesis(data.unifiedSynthesis);
+        }
         if (data.dayTraderValidation) {
           setDayTraderSuite(data.dayTraderValidation);
         }
@@ -1441,7 +2054,10 @@ export function IctDexterView({
           appContextSummary: appContextSummary || undefined,
         }),
       });
-      const data = await resp.json();
+      const data = await parseJsonResponseSafe<{ ok?: boolean; reply?: string; error?: string }>(
+        resp,
+        'Co-Pilot turn',
+      );
       if (!resp.ok || !data.ok) {
         setCopilotMessages((prev) => [
           ...prev,
@@ -1468,6 +2084,16 @@ export function IctDexterView({
       if (speakCopilotReplies && onSpeakTextReply) {
         void onSpeakTextReply(String(data.reply));
       }
+    } catch (err) {
+      setCopilotMessages((prev) => [
+        ...prev,
+        {
+          id: `${Date.now()}-err`,
+          role: 'jarvis',
+          timeframe: activeTvTf.slotName,
+          text: err instanceof Error ? err.message : 'Co-Pilot request failed.',
+        },
+      ]);
     } finally {
       setCopilotLoading(false);
     }
@@ -1587,6 +2213,31 @@ export function IctDexterView({
           </button>
         </div>
       </div>
+
+      <SectionGuidePanel sectionId="ict" />
+
+      {macroAssessment && (
+        <div
+          data-testid="ict-macro-calendar-strip"
+          className={`rounded-xl border px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono ${
+            macroAssessment.phase === 'ACTIVE_BLACKOUT'
+              ? 'border-rose-500/45 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+              : macroAssessment.phase === 'APPROACHING'
+                ? 'border-amber-500/45 bg-amber-500/10 text-amber-700 dark:text-amber-200'
+                : 'ac-surface text-[#646D67] dark:text-[#8E9892]'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              <strong className="text-[#161B18] dark:text-[#E8ECE9]">{macroAssessment.symbol}</strong> · {macroAssessment.reason}
+            </span>
+          </div>
+          <span className="tabular-nums font-semibold shrink-0">
+            {macroAssessment.countdownText}
+          </span>
+        </div>
+      )}
 
       {/* Guided 8-Step Top-Down Progression Stepper (Monthly -> 1M) */}
       <section className="ac-surface rounded-2xl p-4 space-y-3">
@@ -2040,25 +2691,25 @@ export function IctDexterView({
             ) : (
               <>
                 <div className="overflow-x-auto">
-                  <table className="w-full text-[11px] tabular-nums">
+                  <table className="w-full min-w-[440px] text-[11px] tabular-nums">
                     <thead>
                       <tr className="text-[#646D67] dark:text-[#8E9892] border-b border-black/[0.08] dark:border-white/[0.08]">
-                        <th className="py-1 text-left font-medium">Window</th>
-                        <th className="py-1 text-right font-medium">Low (SSL)</th>
-                        <th className="py-1 text-right font-medium">50% EQ</th>
-                        <th className="py-1 text-right font-medium">High (BSL)</th>
-                        <th className="py-1 text-right font-medium">Zone</th>
+                        <th className="py-1.5 pr-2 text-left font-medium whitespace-nowrap">Window</th>
+                        <th className="py-1.5 px-2 text-right font-medium whitespace-nowrap">Low (SSL)</th>
+                        <th className="py-1.5 px-2 text-right font-medium whitespace-nowrap">50% EQ</th>
+                        <th className="py-1.5 px-2 text-right font-medium whitespace-nowrap">High (BSL)</th>
+                        <th className="py-1.5 pl-2 text-right font-medium whitespace-nowrap">Zone</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
                       {latestLiveSnap.ipdaLookback.windows.map((w) => (
                         <tr key={w.lookbackDays}>
-                          <td className="py-1 text-[#161B18] dark:text-[#E8ECE9]">{w.lookbackDays}D Range</td>
-                          <td className="py-1 text-right text-[#646D67] dark:text-[#CBD3CE]">{w.low}</td>
-                          <td className="py-1 text-right text-teal-700 dark:text-cyan-300">{w.equilibrium50}</td>
-                          <td className="py-1 text-right text-[#646D67] dark:text-[#CBD3CE]">{w.high}</td>
+                          <td className="py-1.5 pr-2 text-[#161B18] dark:text-[#E8ECE9] whitespace-nowrap">{w.lookbackDays}D Range</td>
+                          <td className="py-1.5 px-2 text-right text-[#646D67] dark:text-[#CBD3CE] whitespace-nowrap">{w.low}</td>
+                          <td className="py-1.5 px-2 text-right text-teal-700 dark:text-cyan-300 whitespace-nowrap">{w.equilibrium50}</td>
+                          <td className="py-1.5 px-2 text-right text-[#646D67] dark:text-[#CBD3CE] whitespace-nowrap">{w.high}</td>
                           <td
-                            className={`py-1 text-right font-semibold ${
+                            className={`py-1.5 pl-2 text-right font-semibold whitespace-nowrap ${
                               w.zone === 'DISCOUNT'
                                 ? 'text-[#2A8556] dark:text-emerald-400'
                                 : w.zone === 'PREMIUM'
@@ -2166,7 +2817,7 @@ export function IctDexterView({
                 value={thesisNotes}
                 onChange={(e) => setThesisNotes(e.target.value)}
                 placeholder="Smart Money narrative / POI / liquidity context..."
-                className="flex-1 min-w-[220px] bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-[#161B18] dark:text-[#E8ECE9]"
+                className="w-full sm:w-auto sm:flex-1 sm:min-w-[220px] bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-[#161B18] dark:text-[#E8ECE9]"
               />
               <button
                 type="submit"
@@ -2432,6 +3083,27 @@ export function IctDexterView({
             rawMarkdown={aiReport}
             symbol={tvSymbol}
             timeframesCaptured={frames.map((f) => f.timeframe)}
+            dexterAnalysis={analysis}
+            stagingGate={stagingGate}
+            unifiedSynthesis={liveUnifiedSynthesis}
+            dossiersByTf={dossiersByTf}
+            ipdaLookback={latestLiveSnap?.ipdaLookback ?? null}
+            ipdaTime={ipdaTimeLive}
+            macroAssessment={macroAssessment}
+            dayTraderSuite={dayTraderSuite}
+            assetDossier={dossier}
+            livePrice={
+              real5mCandles[real5mCandles.length - 1]?.close ??
+              latestLiveSnap?.primary?.metrics?.lastClose ??
+              latestLiveSnap?.primary?.liveQuote?.mid ??
+              null
+            }
+            precision={fiveMinPrecision}
+            correlatedSymbol={correlatedSmtSymbol}
+            smtComparisonSummary={latestLiveSnap?.smtComparisonSummary ?? null}
+            stagingUnified={stagingPaper}
+            stageUnifiedFeedback={stageFeedback}
+            onStageUnifiedTrade={(rep, opts) => void handleStageUnifiedTrade(rep, opts)}
           />
         )}
       </section>
@@ -2481,7 +3153,10 @@ export function IctDexterView({
             <select
               id="ict-bias"
               value={htfBias}
-              onChange={(e) => setHtfBias(e.target.value as Bias)}
+              onChange={(e) => {
+                setHtfBiasUserLocked(true);
+                setHtfBias(e.target.value as Bias);
+              }}
               className="w-full bg-white dark:bg-[#0B100E] border border-black/15 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-mono text-[#161B18] dark:text-[#E8ECE9]"
             >
               <option value="BEARISH">BEARISH</option>
@@ -2550,15 +3225,29 @@ export function IctDexterView({
         )}
       </section>
 
-      {/* Candlestick + DexterLab SD Chart & Execution Plan */}
+      {/* Coupled 4H PO3 + 15M->5M->1M Candlestick & DexterLab SD Overlay + Cross-Model Gate */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5 items-start">
         <FiveMinSdOverlayChart
           symbol={tvSymbol}
           shortSymbol={symbol}
           timeframe="5M"
           candles={real5mCandles}
+          candlesByTf={{
+            '4H': candles4h,
+            '15M': candles15m,
+            '5M': real5mCandles,
+            '1M': candles1m,
+          }}
+          dossiersByTf={{
+            '4H': dossiersByTf['4H'] ?? null,
+            '15M': dossiersByTf['15M'] ?? null,
+            '5M': dossiersByTf['5M'] ?? fiveMinDossier,
+            '1M': dossiersByTf['1M'] ?? null,
+          }}
           analysis={analysis}
           dossier={fiveMinDossier}
+          fourHourPo3={fourHourPo3}
+          coupledMtf={coupledMtf}
           source={fiveMinSource}
           precision={fiveMinPrecision}
           loading={fiveMinSyncLoading}
@@ -2573,55 +3262,123 @@ export function IctDexterView({
           onSyncReal5m={() => void syncReal5mOverlay(tvSymbol, correlatedSmtSymbol, true)}
         />
 
-        <section className="xl:col-span-5 ac-surface rounded-2xl p-4 space-y-4">
-          <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9] pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
-            ICT 2022 Execution &amp; DexterLab Targets
-          </h3>
+        <section
+          data-testid="cross-model-gate-panel"
+          className="xl:col-span-5 ac-surface rounded-2xl p-4 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-black/[0.08] dark:border-white/[0.08]">
+            <h3 className="text-sm font-display font-semibold text-[#161B18] dark:text-[#E8ECE9]">
+              ICT 2022 Execution &amp; DexterLab Cross-Model Gate
+            </h3>
+            {coupledMtf?.ok && (
+              <span
+                className={`px-2 py-0.5 rounded-lg border text-[10px] font-mono font-semibold ${
+                  coupledMtf.alignmentState === 'FULL_TRIPLE_ALIGNMENT'
+                    ? 'bg-emerald-500/15 text-[#2A8556] dark:text-emerald-300 border-emerald-500/40'
+                    : coupledMtf.alignmentState === 'CONFLICT_NO_BLUFF'
+                      ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40'
+                      : 'bg-sky-500/15 text-sky-700 dark:text-sky-200 border-sky-500/40'
+                }`}
+              >
+                15M→5M→1M: {coupledMtf.alignmentState.replace(/_/g, ' ')}
+              </span>
+            )}
+          </div>
 
           {!analysis ? (
             <div className="py-8 text-xs text-[#646D67] dark:text-[#8E9892]">
-              Click &ldquo;Calculate Levels&rdquo; or load a sample dataset to inspect ICT stages, SD levels, and R:R targets.
+              Click &ldquo;Calculate Levels&rdquo; or load a sample dataset to inspect coupled 4H PO3 + 15M/5M/1M ICT 2022 gates, SD levels, and R:R targets.
             </div>
           ) : (
             <div className="space-y-4 text-xs">
               <div className="grid grid-cols-2 gap-2 font-mono">
                 <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
-                  <span className="text-[#646D67] dark:text-[#8E9892]">1. Sweep</span>
+                  <span className="text-[#646D67] dark:text-[#8E9892]">1. Sweep / POI</span>
                   <span
                     className={
-                      analysis.ictStages.liquiditySweep ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'
+                      (coupledMtf?.ict2022Checklist.liquiditySweepOrPoiTap ?? analysis.ictStages.liquiditySweep)
+                        ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                        : 'text-[#646D67] dark:text-[#8E9892]'
                     }
                   >
-                    {analysis.ictStages.liquiditySweep ? 'CONFIRMED' : 'PENDING'}
+                    {(coupledMtf?.ict2022Checklist.liquiditySweepOrPoiTap ?? analysis.ictStages.liquiditySweep)
+                      ? 'CONFIRMED'
+                      : 'PENDING'}
                   </span>
                 </div>
                 <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
                   <span className="text-[#646D67] dark:text-[#8E9892]">2. Displacement</span>
                   <span
                     className={
-                      analysis.ictStages.displacement ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'
+                      (coupledMtf?.ict2022Checklist.displacementLeavingFvg ?? analysis.ictStages.displacement)
+                        ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                        : 'text-[#646D67] dark:text-[#8E9892]'
                     }
                   >
-                    {analysis.ictStages.displacement ? 'CONFIRMED' : 'PENDING'}
+                    {(coupledMtf?.ict2022Checklist.displacementLeavingFvg ?? analysis.ictStages.displacement)
+                      ? 'CONFIRMED'
+                      : 'PENDING'}
                   </span>
                 </div>
                 <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
-                  <span className="text-[#646D67] dark:text-[#8E9892]">3. MSS</span>
-                  <span className={analysis.ictStages.mss ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'}>
-                    {analysis.ictStages.mss ? 'CONFIRMED' : 'PENDING'}
+                  <span className="text-[#646D67] dark:text-[#8E9892]">3. 1M MSS / CISD</span>
+                  <span
+                    className={
+                      (coupledMtf ? coupledMtf.ict2022Checklist.oneMinMssAndBodyCisd : analysis.ictStages.mss)
+                        ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                        : 'text-amber-600 dark:text-amber-300'
+                    }
+                  >
+                    {coupledMtf
+                      ? coupledMtf.ict2022Checklist.oneMinMssAndBodyCisd
+                        ? 'CONFIRMED'
+                        : 'WAIT 1M'
+                      : analysis.ictStages.mss
+                        ? 'CONFIRMED'
+                        : 'PENDING'}
                   </span>
                 </div>
                 <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
                   <span className="text-[#646D67] dark:text-[#8E9892]">4. FVG / OTE</span>
                   <span
-                    className={analysis.ictStages.fvgOte ? 'text-[#2A8556] dark:text-[#5DBE8A]' : 'text-[#646D67] dark:text-[#8E9892]'}
+                    className={
+                      (coupledMtf?.ict2022Checklist.retracementIntoFvgOrOte ?? analysis.ictStages.fvgOte)
+                        ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                        : 'text-[#646D67] dark:text-[#8E9892]'
+                    }
                   >
-                    {analysis.ictStages.fvgOte ? 'CONFIRMED' : 'PENDING'}
+                    {(coupledMtf?.ict2022Checklist.retracementIntoFvgOrOte ?? analysis.ictStages.fvgOte)
+                      ? 'CONFIRMED'
+                      : 'PENDING'}
                   </span>
                 </div>
+                {fourHourPo3?.ok && (
+                  <>
+                    <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                      <span className="text-[#646D67] dark:text-[#8E9892]">5. 4H PO3 Bias</span>
+                      <span
+                        className={
+                          coupledMtf?.ict2022Checklist.fourHourPo3Aligned
+                            ? 'text-[#2A8556] dark:text-[#5DBE8A]'
+                            : 'text-amber-600 dark:text-amber-300'
+                        }
+                      >
+                        {fourHourPo3.bias} ({fourHourPo3.activeCandleRole.split('_')[0]})
+                      </span>
+                    </div>
+                    <div className="ac-surface-muted p-2.5 rounded-xl flex justify-between">
+                      <span className="text-[#646D67] dark:text-[#8E9892]">6. 15M Range P/D</span>
+                      <span className="text-teal-700 dark:text-cyan-300">
+                        {coupledMtf?.tf15m.available
+                          ? `${coupledMtf.tf15m.zone} (${coupledMtf.tf15m.positionInRangePct}%)`
+                          : '—'}
+                      </span>
+                    </div>
+                  </>
+                )}
               </div>
 
-              {analysis.executionPlan && analysis.dexterlabSd && (
+              {(coupledMtf?.executionPlan || (analysis.executionPlan && analysis.dexterlabSd)) && (
                 <table className="w-full font-mono tabular-nums text-xs">
                   <thead>
                     <tr className="text-[#646D67] dark:text-[#8E9892] border-b border-black/[0.08] dark:border-white/[0.08]">
@@ -2631,68 +3388,97 @@ export function IctDexterView({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-black/[0.06] dark:divide-white/[0.06]">
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Entry (FVG CE / OTE)</td>
-                      <td className="py-1.5 text-right text-teal-700 dark:text-cyan-300">
-                        {analysis.executionPlan.entry}
-                      </td>
-                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">
-                        OTE {analysis.dexterlabSd.ote705}
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Hard Stop Loss</td>
-                      <td className="py-1.5 text-right text-rose-600 dark:text-rose-400">
-                        {analysis.executionPlan.stopLoss}
-                      </td>
-                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Invalidation</td>
-                    </tr>
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP1 (-1.0 SD)</td>
-                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
-                        {analysis.executionPlan.tp1Neg1_0Sd}
-                      </td>
-                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
-                        {analysis.executionPlan.rrTp1}R
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP2 (-2.0 SD)</td>
-                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
-                        {analysis.executionPlan.tp2Neg2_0Sd}
-                      </td>
-                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
-                        {analysis.executionPlan.rrTp2}R
-                      </td>
-                    </tr>
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Extended (-2.5 SD)</td>
-                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
-                        {analysis.executionPlan.tp2ExtNeg2_5Sd}
-                      </td>
-                      <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Terminus</td>
-                    </tr>
-                    <tr>
-                      <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Runner (-4.0 SD)</td>
-                      <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">
-                        {analysis.executionPlan.runnerNeg4_0Sd}
-                      </td>
-                      <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">
-                        {analysis.executionPlan.rrRunner}R
-                      </td>
-                    </tr>
+                    {(() => {
+                      const cep = coupledMtf?.executionPlan;
+                      const dep = analysis.executionPlan;
+                      const dsd = coupledMtf?.dexterSd5m ?? analysis.dexterlabSd;
+                      const entry = cep?.entry ?? dep?.entry ?? 0;
+                      const sl = cep?.stopLoss ?? dep?.stopLoss ?? 0;
+                      const tp1 = cep?.tp1Neg1_0Sd ?? dep?.tp1Neg1_0Sd ?? 0;
+                      const tp1b = cep?.tp1bNeg1_5Sd ?? dsd?.sdNeg1_5 ?? tp1;
+                      const tp2 = cep?.tp2Neg2_0Sd ?? dep?.tp2Neg2_0Sd ?? 0;
+                      const tp2e = cep?.tp2ExtNeg2_5Sd ?? dep?.tp2ExtNeg2_5Sd ?? 0;
+                      const tp3 = cep?.runnerNeg4_0Sd ?? dep?.runnerNeg4_0Sd ?? 0;
+                      const rr1 = cep?.rrTp1 ?? dep?.rrTp1 ?? 0;
+                      const rr2 = cep?.rrTp2 ?? dep?.rrTp2 ?? 0;
+                      const rr3 = cep?.rrRunner ?? dep?.rrRunner ?? 0;
+                      const srcTf = cep?.entrySourceTf ?? analysis.timeframe;
+                      return (
+                        <>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">
+                              Entry ({srcTf} FVG CE / OTE)
+                            </td>
+                            <td className="py-1.5 text-right text-teal-700 dark:text-cyan-300">{entry}</td>
+                            <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">
+                              {dsd ? `OTE ${dsd.ote705}` : srcTf}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Hard Stop Loss</td>
+                            <td className="py-1.5 text-right text-rose-600 dark:text-rose-400">{sl}</td>
+                            <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Invalidation</td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP1 (-1.0 SD)</td>
+                            <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">{tp1}</td>
+                            <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">{rr1}R</td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Silver Bullet (-1.5 SD)</td>
+                            <td className="py-1.5 text-right text-teal-700 dark:text-cyan-300">{tp1b}</td>
+                            <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Move SL → BE</td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">TP2 (-2.0 SD)</td>
+                            <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">{tp2}</td>
+                            <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">{rr2}R</td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Extended (-2.5 SD)</td>
+                            <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">{tp2e}</td>
+                            <td className="py-1.5 text-right text-[#646D67] dark:text-[#8E9892]">Terminus</td>
+                          </tr>
+                          <tr>
+                            <td className="py-1.5 text-[#353C38] dark:text-[#CBD3CE]">Runner (-4.0 SD)</td>
+                            <td className="py-1.5 text-right text-[#161B18] dark:text-[#E8ECE9]">{tp3}</td>
+                            <td className="py-1.5 text-right text-[#2A8556] dark:text-emerald-400">{rr3}R</td>
+                          </tr>
+                        </>
+                      );
+                    })()}
                   </tbody>
                 </table>
               )}
 
               <div className="pt-2 border-t border-black/[0.08] dark:border-white/[0.08] text-[#353C38] dark:text-[#CBD3CE]">
                 <span className="text-[#646D67] dark:text-[#8E9892]">Invalidation: </span>
-                <span className="font-mono text-rose-600 dark:text-rose-300">{analysis.invalidation}</span>
+                <span className="font-mono text-rose-600 dark:text-rose-300">
+                  {coupledMtf?.invalidation ?? analysis.invalidation}
+                </span>
               </div>
+
+              <ReconciliationCard
+                compact
+                reconciliation={activeReconciliation}
+                stagingGate={stagingGate}
+              />
             </div>
           )}
         </section>
       </div>
+
+      {/* Live Unified Final Synthesis Playbook (Always synced across Quant, IPDA, SMT, Macro & 10-Section) */}
+      {(analysis || Object.keys(dossiersByTf).length > 0 || latestLiveSnap?.ipdaLookback) && !aiReport && (
+        <FinalUnifiedReportCard
+          report={liveUnifiedSynthesis}
+          macroInBlackout={Boolean(activeWorkspace?.macroBlackoutPauseEnabled !== false && macroAssessment?.inBlackout)}
+          macroReason={macroAssessment?.reason ?? null}
+          staging={stagingPaper}
+          stageFeedback={stageFeedback}
+          onStageTrade={(rep, opts) => void handleStageUnifiedTrade(rep, opts)}
+        />
+      )}
 
       {/* Synced Day-Trader-Skill Quant Gate, 10,000-Path Time Machine & Algorithmic ICT Telemetry */}
       <section

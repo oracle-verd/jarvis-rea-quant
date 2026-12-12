@@ -38,10 +38,22 @@
     --ac-glass-hover: rgba(44, 50, 46, 0.88);
   }
 
+  html {
+    overflow-x: clip;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    scroll-behavior: smooth;
+  }
+
   body {
     font-family: var(--font-sans);
     background-color: var(--ac-bg);
     color: var(--ac-text);
+    min-height: 100vh;
+    min-height: 100dvh;
+    overflow-x: clip;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
     transition: background-color 200ms cubic-bezier(0.16, 1, 0.3, 1), color 200ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
@@ -53,10 +65,30 @@
   .font-display {
     font-family: var(--font-display);
   }
+
+  /* High-contrast focus indicator for Desktop keyboard & Android TV D-Pad remotes */
+  :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+    outline: 2px solid #5DBE8A;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 4px rgba(93, 190, 138, 0.22);
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.safe-pt {
+  padding-top: max(0.75rem, env(safe-area-inset-top));
+}
+
+.safe-pb {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.safe-px {
+  padding-left: max(0.75rem, env(safe-area-inset-left));
+  padding-right: max(0.75rem, env(safe-area-inset-right));
 }
 
 .ac-surface {
@@ -75,10 +107,8 @@
   background-color: var(--ac-glass-bg);
   border: 1px solid var(--ac-border);
   color: var(--ac-text);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 1px 2px rgba(0, 0, 0, 0.08);
-  transition: all 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: background-color 150ms ease, border-color 150ms ease, transform 150ms ease;
 }
 
 .ac-glass-btn:hover:not(:disabled) {
@@ -91,9 +121,8 @@
   background: linear-gradient(180deg, #252C28 0%, #171C19 100%);
   color: #F4F7F5;
   border: 1px solid rgba(255, 255, 255, 0.16);
-  backdrop-filter: blur(12px);
   box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.22), 0 4px 12px rgba(0, 0, 0, 0.16);
-  transition: all 200ms cubic-bezier(0.16, 1, 0.3, 1);
+  transition: filter 150ms ease, transform 150ms ease;
 }
 
 .dark .ac-primary-btn {
@@ -130,4 +159,91 @@
   background-color: #2C322E;
   color: #E8ECE9;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+/* iOS & Android Touch Ergonomics: prevent Safari auto-zoom (<16px inputs) & sticky hover */
+@media (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  button,
+  [role="button"],
+  .ac-glass-btn,
+  .ac-primary-btn {
+    min-height: 36px;
+  }
+}
+
+@media (hover: none) {
+  .ac-glass-btn:hover:not(:disabled),
+  .ac-primary-btn:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* Android TV / 10-Foot Experience Mode */
+html[data-device-mode="tv"] {
+  font-size: 17px;
+}
+
+@media (min-width: 1600px) {
+  html[data-device-mode="tv"] {
+    font-size: 18px;
+  }
+}
+
+html[data-device-mode="tv"] body {
+  padding: max(12px, 1.5vh) max(16px, 2vw);
+}
+
+html[data-device-mode="tv"] :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 3px solid #38bdf8;
+  outline-offset: 3px;
+  box-shadow: 0 0 0 6px rgba(56, 189, 248, 0.28), 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+html[data-device-mode="tv"] .ac-glass-btn,
+html[data-device-mode="tv"] .ac-primary-btn {
+  min-height: 44px;
+}
+
+/* Clean custom scrollbars on desktop/TV while keeping touch scroll fluid */
+.scrollbar-thin::-webkit-scrollbar {
+  height: 4px;
+  width: 4px;
+}
+
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background-color: rgba(142, 152, 146, 0.35);
+  border-radius: 9999px;
+}
+
+/* Smooth frame pacing on low-end PCs, Android WebViews, Smart TVs & reduced motion */
+html[data-perf-tier="lite"] *,
+html[data-perf-tier="lite"] *::before,
+html[data-perf-tier="lite"] *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-perf-tier="lite"] .ac-surface,
+html[data-perf-tier="lite"] .ac-glass-btn,
+html[data-perf-tier="lite"] .ac-primary-btn {
+  transition-duration: 90ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }

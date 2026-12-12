@@ -1,6 +1,7 @@
 import { FormEvent, ReactNode, useState } from 'react';
 import { ExternalLink, Palette, Send } from 'lucide-react';
 import { MARK57_ACCENTS, Mark57AccentId } from '../lib/mark57Protocol';
+import { SectionGuidePanel } from './SectionGuidePanel';
 import {
   ArtifactSummary,
   CommandEntry,
@@ -142,6 +143,8 @@ export function CoreCommandView({
           </div>
         </div>
       </div>
+
+      <SectionGuidePanel sectionId="core" />
 
       {/* Conversational Voice + Holo Canvas Panel */}
       {voicePanel}

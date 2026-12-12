@@ -8,17 +8,52 @@ import {
   FileCode2,
   LayoutTemplate,
 } from 'lucide-react';
-import { parseMasterAnalysisLevels } from '../lib/ipdaEngine';
+import { type TimeframeIctDossier, type IctSetupAnalysis } from '../lib/ictDexter';
+import {
+  type AssetDossier,
+  type IpdaLookbackMatrix,
+  type IpdaTimeEngineState,
+  parseMasterAnalysisLevels,
+} from '../lib/ipdaEngine';
+import { type MacroBlackoutAssessment } from '../lib/macroCalendar';
 import {
   type ParsedReportSection,
   type ReportBlock,
   parseMasterStandardReport,
 } from '../lib/masterReportParser';
+import { reconcileSection10AndDexterLab } from '../lib/modelReconciler';
+import {
+  buildUnifiedIctSynthesis,
+  type FinalUnifiedTradeReport,
+  type UnifiedDayTraderSuiteInput,
+} from '../lib/unifiedIctSynthesis';
+import { FinalUnifiedReportCard } from './FinalUnifiedReportCard';
+import { ReconciliationCard, type ReconciliationStagingGateProps } from './ReconciliationCard';
+import { SectionGuidePanel } from './SectionGuidePanel';
 
 interface MasterStandardReportProps {
   rawMarkdown: string;
   symbol: string;
   timeframesCaptured: string[];
+  dexterAnalysis?: IctSetupAnalysis | null;
+  stagingGate?: ReconciliationStagingGateProps | null;
+  unifiedSynthesis?: FinalUnifiedTradeReport | null;
+  dossiersByTf?: Partial<Record<string, TimeframeIctDossier>> | null;
+  ipdaLookback?: IpdaLookbackMatrix | null;
+  ipdaTime?: IpdaTimeEngineState | null;
+  macroAssessment?: MacroBlackoutAssessment | null;
+  dayTraderSuite?: UnifiedDayTraderSuiteInput | null;
+  assetDossier?: AssetDossier | null;
+  livePrice?: number | null;
+  precision?: number;
+  correlatedSymbol?: string | null;
+  smtComparisonSummary?: string | null;
+  stagingUnified?: boolean;
+  stageUnifiedFeedback?: string | null;
+  onStageUnifiedTrade?: (
+    report: FinalUnifiedTradeReport,
+    opts?: { overrideMacroBlackout?: boolean },
+  ) => void;
 }
 
 type LineContextTone = 'neutral' | 'entry' | 'sl' | 'tp' | 'smt' | 'status';
@@ -335,6 +370,22 @@ export function MasterStandardReport({
   rawMarkdown,
   symbol,
   timeframesCaptured,
+  dexterAnalysis = null,
+  stagingGate = null,
+  unifiedSynthesis = null,
+  dossiersByTf = null,
+  ipdaLookback = null,
+  ipdaTime = null,
+  macroAssessment = null,
+  dayTraderSuite = null,
+  assetDossier = null,
+  livePrice = null,
+  precision = 2,
+  correlatedSymbol = null,
+  smtComparisonSummary = null,
+  stagingUnified = false,
+  stageUnifiedFeedback = null,
+  onStageUnifiedTrade,
 }: MasterStandardReportProps) {
   const [viewMode, setViewMode] = useState<'formatted' | 'raw'>('formatted');
   const [copied, setCopied] = useState(false);
@@ -342,6 +393,54 @@ export function MasterStandardReport({
 
   const parsed = useMemo(() => parseMasterStandardReport(rawMarkdown), [rawMarkdown]);
   const extractedLevels = useMemo(() => parseMasterAnalysisLevels(rawMarkdown), [rawMarkdown]);
+  const reconciliation = useMemo(
+    () =>
+      reconcileSection10AndDexterLab({
+        symbol,
+        section10: {
+          operationalStatus: parsed.operationalStatus,
+          parsedLevels: extractedLevels,
+        },
+        dexterAnalysis,
+      }),
+    [dexterAnalysis, extractedLevels, parsed.operationalStatus, symbol],
+  );
+
+  const resolvedUnified = useMemo(
+    () =>
+      unifiedSynthesis ??
+      buildUnifiedIctSynthesis({
+        symbol,
+        correlatedSymbol,
+        livePrice,
+        precision,
+        dossiersByTf,
+        dexterAnalysis,
+        masterReportMarkdown: rawMarkdown,
+        ipdaLookback,
+        ipdaTime,
+        macroAssessment,
+        dayTraderSuite,
+        assetDossier,
+        smtComparisonSummary,
+      }),
+    [
+      assetDossier,
+      correlatedSymbol,
+      dayTraderSuite,
+      dexterAnalysis,
+      dossiersByTf,
+      ipdaLookback,
+      ipdaTime,
+      livePrice,
+      macroAssessment,
+      precision,
+      rawMarkdown,
+      smtComparisonSummary,
+      symbol,
+      unifiedSynthesis,
+    ],
+  );
 
   const anyCollapsed = parsed.sections.some((s) => collapsedSections[s.number]);
 
@@ -372,10 +471,13 @@ export function MasterStandardReport({
     if (!ok && typeof document !== 'undefined') {
       const ta = document.createElement('textarea');
       ta.value = rawMarkdown;
+      ta.setAttribute('readonly', '');
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
+      ta.focus();
       ta.select();
+      ta.setSelectionRange(0, rawMarkdown.length);
       try {
         ok = document.execCommand('copy');
       } finally {
@@ -570,9 +672,28 @@ export function MasterStandardReport({
                 {extractedLevels.tp2 ?? '—'}
               </div>
             </div>
+
+            <div className="col-span-2 sm:col-span-3 lg:col-span-6 pt-2 border-t border-black/[0.06] dark:border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[#646D67] dark:text-[#8E9892]">
+                Cross-Model Gate (Sec. 10 ↔ 5M DexterLab):
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border font-mono font-semibold ${
+                  reconciliation.status === 'TIMEFRAME_CONFLICT_STANDBY'
+                    ? 'border-amber-500/40 bg-amber-500/12 text-amber-700 dark:text-amber-200'
+                    : reconciliation.status === 'ALIGNED_EXECUTION'
+                      ? 'border-emerald-500/40 bg-emerald-500/12 text-[#2A8556] dark:text-emerald-300'
+                      : 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-200'
+                }`}
+              >
+                {reconciliation.badgeLabel} · {reconciliation.effectiveAction}
+              </span>
+            </div>
           </div>
         )}
       </div>
+
+      <SectionGuidePanel sectionId="master_report" compact />
 
       {/* Body Content */}
       {viewMode === 'raw' ? (
@@ -640,6 +761,15 @@ export function MasterStandardReport({
               );
             })
           )}
+          <ReconciliationCard reconciliation={reconciliation} stagingGate={stagingGate} />
+          <FinalUnifiedReportCard
+            report={resolvedUnified}
+            macroInBlackout={Boolean(stagingGate?.macroInBlackout)}
+            macroReason={stagingGate?.macroReason ?? macroAssessment?.reason ?? null}
+            staging={stagingUnified}
+            stageFeedback={stageUnifiedFeedback ?? stagingGate?.feedback ?? null}
+            onStageTrade={onStageUnifiedTrade}
+          />
         </div>
       )}
     </div>

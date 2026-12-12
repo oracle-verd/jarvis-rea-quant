@@ -8,6 +8,7 @@ interface BeforeInstallPromptEvent extends Event {
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
+  const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
     const standalone =
@@ -15,6 +16,12 @@ export function usePWAInstall() {
       (window.matchMedia('(display-mode: standalone)').matches ||
         (navigator as unknown as { standalone?: boolean }).standalone === true);
     setIsInstalled(standalone);
+
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+    const iosDetected =
+      /iphone|ipad|ipod/i.test(ua) ||
+      (/macintosh/i.test(ua) && (navigator.maxTouchPoints ?? 0) > 1);
+    setIsIOS(iosDetected);
 
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
@@ -47,6 +54,7 @@ export function usePWAInstall() {
   return {
     canInstall: deferredPrompt !== null && !isInstalled,
     isInstalled,
+    isIOS,
     triggerInstall,
   };
 }
